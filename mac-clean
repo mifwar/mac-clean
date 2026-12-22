@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 VERSION = "1.0.0"
@@ -1146,6 +1147,57 @@ def r_keep(want):
 # rule evaluation
 # --------------------------------------------------------------------------
 
+class Progress:
+    """Spinner line on stderr while rules run, drawn only when stderr is a terminal,
+    so pipes, --json and agents see no extra output. MAC_CLEAN_PROGRESS=0 turns it off."""
+
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self, total):
+        self.total, self.idx, self.label, self.found = total, 0, "", 0
+        self.on = sys.stderr.isatty() and os.environ.get("MAC_CLEAN_PROGRESS", "1") != "0"
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self):
+        self.t0 = time.time()
+        if self.on:
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.on:
+            self._stop.set()
+            self._thread.join()
+            self._write("")
+
+    def step(self, idx, label):
+        self.idx, self.label = idx, label
+
+    def warn(self, msg):
+        """Print a message line without the spinner overwriting it."""
+        if self.on:
+            self._write(msg + "\n")
+        else:
+            sys.stderr.write(msg + "\n")
+
+    def _write(self, text):
+        with self._lock:
+            sys.stderr.write("\r\033[K" + text)
+            sys.stderr.flush()
+
+    def _run(self):
+        n = 0
+        while not self._stop.wait(0.1):
+            cols = shutil.get_terminal_size((80, 20)).columns
+            line = "%s scanning [%d/%d] %s · %ds · found %s" % (
+                self.FRAMES[n % len(self.FRAMES)], self.idx + 1, self.total, self.label,
+                int(time.time() - self.t0), fmt_bytes(self.found))
+            self._write(line[:max(10, cols - 1)])
+            n += 1
+
+
 def evaluate(ids=None):
     if ids is None:
         want = lambda _i: True  # noqa: E731
@@ -1153,13 +1205,18 @@ def evaluate(ids=None):
         ids = set(ids)
         want = lambda i: i in ids or (i.endswith("-") and any(x.startswith(i) for x in ids))  # noqa: E731
     items = []
-    for fn in RULES:
-        try:
-            res = fn(want) or []
-        except Exception as ex:  # noqa: BLE001
-            sys.stderr.write("mac-clean: rule %s failed: %s\n" % (fn.__name__, ex))
-            res = []
-        items += [it for it in res if it]
+    with Progress(len(RULES)) as prog:
+        for i, fn in enumerate(RULES):
+            prog.step(i, fn.__name__[2:].replace("_", "-"))
+            try:
+                res = fn(want) or []
+            except Exception as ex:  # noqa: BLE001
+                prog.warn("mac-clean: rule %s failed: %s" % (fn.__name__, ex))
+                res = []
+            for it in res:
+                if it:
+                    items.append(it)
+                    prog.found += it["bytes"]
     return items
 
 

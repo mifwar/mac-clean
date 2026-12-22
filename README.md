@@ -31,6 +31,10 @@ into `~/.cache/mac-clean/phys` on first use, falls back to `du` if clang is miss
 IDs right before deleting them, prints `removed X measured · disk free A -> B`, and appends
 a line to `~/.local/state/mac-clean/audit.log`.
 
+In a terminal, `scan` and `clean` show a live progress line on stderr (current rule, elapsed
+time, size found so far). It is erased before results print and never appears when output
+is piped or captured, so agents and `--json` see no change. `MAC_CLEAN_PROGRESS=0` turns it off.
+
 ## Tiers
 
 - **safe** — pure cache/scratch, regenerates on its own: Electron caches (T3 Code, Slack),

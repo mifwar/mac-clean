@@ -1,0 +1,1517 @@
+#!/usr/bin/env python3
+"""mac-clean - clone-aware macOS disk cleanup scanner / cleaner.
+
+Works on any Mac (macOS 12+, Python 3.9+). Shared via ~/Sync/mac-disk-cleanup/bin.
+
+  mac-clean status [--json]                 disk / swap / uptime / Full Disk Access
+  mac-clean scan [--json] [--tier T] [--no-keep]
+                                            ranked candidates: safe / rebuildable / call / keep
+  mac-clean discover [PATH] [--top N] [--json]
+                                            largest children of PATH (real, clone-aware bytes)
+  mac-clean clean ID... [--tier safe|rebuildable] [--yes] [--json]
+                                            dry-run unless --yes; re-evaluates rules before deleting
+
+Sizes are physical bytes (F_LOG2PHYS_EXT), so APFS clones (pnpm store, node_modules,
+worktrees) are not double counted. `clean` refuses paths outside $HOME / the user
+cache dir, refuses to touch the current working directory, and never runs for
+tier `call`/`keep` without explicit IDs.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+VERSION = "1.0.0"
+HOME = os.path.realpath(os.path.expanduser("~"))
+SCRIPT_PATH = os.path.realpath(__file__)
+SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
+PHYS_SRC = os.path.join(SCRIPT_DIR, "phys.c")
+CACHE_DIR = os.path.join(HOME, ".cache", "mac-clean")
+PHYS_BIN = os.path.join(CACHE_DIR, "phys")
+STATE_DIR = os.path.join(HOME, ".local", "state", "mac-clean")
+AUDIT_LOG = os.path.join(STATE_DIR, "audit.log")
+TIERS = ["safe", "rebuildable", "call", "keep"]
+DAY = 86400.0
+
+
+def e(path):
+    return os.path.expanduser(path)
+
+
+def short(path):
+    if path.startswith(HOME + os.sep):
+        return "~" + path[len(HOME):]
+    return path
+
+
+def run(cmd, timeout=120, cwd=None):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout, cwd=cwd)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as ex:  # noqa: BLE001
+        return 1, "", str(ex)
+
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "K", "M", "G", "T"):
+        if abs(n) < 1024 or unit == "T":
+            if unit == "B":
+                return "%d%s" % (int(n), unit)
+            if n >= 100:
+                return "%.0f%s" % (n, unit)
+            if n >= 10:
+                return "%.1f%s" % (n, unit)
+            return "%.2f%s" % (n, unit)
+        n /= 1024.0
+    return "%.1fT" % n
+
+
+def fmt_gib(n):
+    return "%.1f GiB" % (float(n or 0) / (1024.0 ** 3))
+
+
+def darwin_cache_dir():
+    rc, out, _ = run(["getconf", "DARWIN_USER_CACHE_DIR"], timeout=10)
+    d = out.strip()
+    if rc == 0 and d and os.path.isdir(d):
+        return d if d.endswith(os.sep) else d + os.sep
+    return None
+
+
+# --------------------------------------------------------------------------
+# phys helper (APFS clone-aware physical extents)
+# --------------------------------------------------------------------------
+
+def ensure_phys():
+    try:
+        if os.path.exists(PHYS_BIN) and os.path.exists(PHYS_SRC) and \
+                os.path.getmtime(PHYS_BIN) >= os.path.getmtime(PHYS_SRC):
+            return PHYS_BIN
+        if not os.path.exists(PHYS_SRC):
+            return None
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = "%s.%d.tmp" % (PHYS_BIN, os.getpid())
+        rc, _, _ = run(["clang", "-O2", "-o", tmp, PHYS_SRC], timeout=180)
+        if rc != 0:
+            return None
+        os.replace(tmp, PHYS_BIN)
+        return PHYS_BIN
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def measure_items(paths):
+    """Return (total_unique_physical, {path: physical}, {path: allocated}, {path: files})."""
+    paths = [p for p in paths if p and os.path.lexists(p)]
+    per = {p: 0 for p in paths}
+    alloc = {p: 0 for p in paths}
+    files = {p: 0 for p in paths}
+    if not paths:
+        return 0, per, alloc, files
+    phys = ensure_phys()
+    if phys:
+        rc, out, _ = run([phys, "-j"] + paths, timeout=1800)
+        if rc == 0 and out.strip():
+            try:
+                d = json.loads(out)
+                for it in d.get("items", []):
+                    per[it["path"]] = int(it.get("physical", 0))
+                    alloc[it["path"]] = int(it.get("allocated", 0))
+                    files[it["path"]] = int(it.get("files", 0))
+                return int(d.get("physical", 0)), per, alloc, files
+            except Exception:  # noqa: BLE001
+                pass
+    # fallback: du (no clone dedupe)
+    total = 0
+    for p in paths:
+        rc, out, _ = run(["du", "-xk", "-d0", p], timeout=1800)
+        try:
+            kb = int(out.split()[0])
+        except Exception:  # noqa: BLE001
+            kb = 0
+        per[p] = kb * 1024
+        alloc[p] = kb * 1024
+        total += per[p]
+    return total, per, alloc, files
+
+
+def measure(paths):
+    paths = [p for p in paths if p and os.path.lexists(p)]
+    if not paths:
+        return {"physical": 0, "allocated": 0, "logical": 0, "files": 0}
+    total, _, alloc, files = measure_items(paths)
+    return {"physical": total, "allocated": sum(alloc.values()),
+            "logical": 0, "files": sum(files.values())}
+
+
+# --------------------------------------------------------------------------
+# system info
+# --------------------------------------------------------------------------
+
+def disk_info():
+    st = os.statvfs("/System/Volumes/Data")
+    total = st.f_blocks * st.f_frsize
+    free = st.f_bavail * st.f_frsize
+    used = total - free
+    pct = int(round(used * 100.0 / total)) if total else 0
+    return {"free": free, "total": total, "used": used, "percent": pct}
+
+
+def parse_size(text):
+    m = re.match(r"\s*([\d.]+)\s*([KMGT]?)", text or "")
+    if not m:
+        return 0
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[m.group(2)]
+    return int(float(m.group(1)) * mult)
+
+
+def swap_info():
+    rc, out, _ = run(["sysctl", "-n", "vm.swapusage"], timeout=10)
+    d = {"total": 0, "used": 0, "free": 0}
+    for key in ("total", "used", "free"):
+        m = re.search(r"%s\s*=\s*([\d.]+[KMGT]?)" % key, out)
+        if m:
+            d[key] = parse_size(m.group(1))
+    return d
+
+
+def uptime_seconds():
+    rc, out, _ = run(["sysctl", "-n", "kern.boottime"], timeout=10)
+    m = re.search(r"sec\s*=\s*(\d+)", out)
+    return max(0, int(time.time()) - int(m.group(1))) if m else 0
+
+
+def fmt_uptime(sec):
+    d, rem = divmod(int(sec), 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return "%dd %dh" % (d, h)
+    if h:
+        return "%dh %dm" % (h, m)
+    return "%dm" % m
+
+
+def host_info():
+    rc, out, _ = run(["scutil", "--get", "ComputerName"], timeout=10)
+    host = out.strip() if rc == 0 and out.strip() else os.uname().nodename
+    rc, out, _ = run(["sw_vers", "-productVersion"], timeout=10)
+    osv = out.strip() if rc == 0 else ""
+    return host, osv
+
+
+def tcc_probe():
+    probes = ["~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared",
+              "~/Library/Mail", "~/Library/Messages",
+              "~/Library/Safari", "~/Library/Application Support/Google/Chrome",
+              "~/Library/Application Support/Firefox", "~/Library/Application Support/discord",
+              "~/.Trash"]
+    denied = []
+    for p in probes:
+        fp = e(p)
+        if not os.path.exists(fp):
+            continue
+        try:
+            os.listdir(fp)
+        except PermissionError:
+            denied.append(p)
+        except OSError:
+            pass
+    return {"granted": len(denied) == 0, "denied": denied}
+
+
+# --------------------------------------------------------------------------
+# process guards
+# --------------------------------------------------------------------------
+
+def running_basenames():
+    rc, out, _ = run(["ps", "-Ao", "comm="], timeout=20)
+    names = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if line:
+            names.add(os.path.basename(line))
+    return names
+
+
+def next_running_projects():
+    """Real paths of cwds of running next dev/build/start processes."""
+    rc, out, _ = run(["ps", "-Ao", "pid=,command="], timeout=20)
+    pids = []
+    rx = re.compile(r"(next-server|next start|next dev|next build|npm exec next|/next/dist/bin/next|next-router-worker)")
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        pid, _, cmd = line.partition(" ")
+        if "mac-clean" in cmd or "lsof" in cmd:
+            continue
+        if rx.search(cmd):
+            pids.append(pid.strip())
+    dirs = set()
+    if pids:
+        rc, out, _ = run(["lsof", "-a", "-p", ",".join(pids), "-d", "cwd", "-Fn"], timeout=30)
+        for line in out.splitlines():
+            if line.startswith("n") and len(line) > 1:
+                dirs.add(os.path.realpath(line[1:]))
+    return dirs
+
+
+def overlaps(path, dirs):
+    for d in dirs:
+        if path == d or path.startswith(d + os.sep) or d.startswith(path + os.sep):
+            return d
+    return None
+
+
+def codex_running(names):
+    return any(n == "codex" or n.startswith("codex-") for n in names)
+
+
+# --------------------------------------------------------------------------
+# rules
+# --------------------------------------------------------------------------
+
+RULES = []
+
+
+def rule(fn):
+    RULES.append(fn)
+    return fn
+
+
+def mk(item_id, tier, title, paths=None, note="", action="rm", cmd=None, blocked=None,
+       extra=None, force=False):
+    paths = [p for p in (paths or []) if p]
+    m = measure(paths) if paths else {"physical": 0, "allocated": 0, "files": 0}
+    b = m["physical"]
+    if b == 0 and not force and action != "cmd":
+        return None
+    it = {"id": item_id, "tier": tier, "title": title, "bytes": b,
+          "allocated": m.get("allocated", 0), "files": m.get("files", 0),
+          "paths": paths, "action": action, "note": note}
+    if cmd:
+        it["cmd"] = cmd
+    if blocked:
+        it["blocked"] = blocked
+    if extra:
+        it.update(extra)
+    return it
+
+
+def old_regular_files(dirpath, cutoff):
+    out = []
+    try:
+        names = os.listdir(dirpath)
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(dirpath, n)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+            out.append(p)
+    return out
+
+
+def find_next_dirs(roots, max_depth=7):
+    found = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        root = os.path.realpath(root)
+        for dirpath, dirnames, _ in os.walk(root, topdown=True, onerror=lambda _e: None):
+            depth = dirpath[len(root):].count(os.sep)
+            if depth >= max_depth:
+                dirnames[:] = []
+                continue
+            if ".next" in dirnames:
+                p = os.path.join(dirpath, ".next")
+                dirnames.remove(".next")
+                if os.path.isdir(p) and not os.path.islink(p):
+                    found.append(p)
+            for skip in ("node_modules", ".git"):
+                if skip in dirnames:
+                    dirnames.remove(skip)
+    return found
+
+
+def find_lode_tmp(roots, max_depth=7):
+    found = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        root = os.path.realpath(root)
+        for dirpath, dirnames, _ in os.walk(root, topdown=True, onerror=lambda _e: None):
+            depth = dirpath[len(root):].count(os.sep)
+            if depth >= max_depth:
+                dirnames[:] = []
+                continue
+            if "lode" in dirnames:
+                t = os.path.join(dirpath, "lode", "tmp")
+                dirnames.remove("lode")
+                if os.path.isdir(t) and not os.path.islink(t):
+                    found.append(t)
+            for skip in ("node_modules", ".git", ".next"):
+                if skip in dirnames:
+                    dirnames.remove(skip)
+    return found
+
+
+# ---- safe: pure caches / scratch -----------------------------------------
+
+@rule
+def r_t3_cache(want):
+    if not want("t3-cache"):
+        return []
+    bases = [e("~/Library/Application Support/t3code-v2"),
+             e("~/Library/Application Support/t3code-backend-recovery")]
+    names = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache")
+    paths = []
+    for b in bases:
+        for n in names:
+            p = os.path.join(b, n)
+            if os.path.isdir(p) and not os.path.islink(p):
+                paths.append(p)
+    return [mk("t3-cache", "safe", "T3 Code Electron caches (Cache, Code Cache, GPU caches)", paths,
+               action="clear",
+               note="Chromium HTTP/GPU caches; T3 rebuilds them. Session data (Partitions, IndexedDB, Local Storage) untouched.")]
+
+
+@rule
+def r_t3_updater(want):
+    if not want("t3-updater"):
+        return []
+    paths = [e("~/Library/Caches/t3code-updater")]
+    return [mk("t3-updater", "safe", "T3 updater download cache", paths, action="clear",
+               note="Downloaded T3 update payloads; re-downloaded when needed.")]
+
+
+@rule
+def r_t3_logs(want):
+    if not want("t3-logs-old"):
+        return []
+    base = e("~/.t3/userdata/logs")
+    cutoff = time.time() - 3 * DAY
+    paths = []
+    try:
+        names = os.listdir(base)
+    except OSError:
+        names = []
+    for n in names:
+        if re.search(r"\.(ndjson|log|log\.old)\.\d+$", n) or n.endswith(".old"):
+            p = os.path.join(base, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                paths.append(p)
+    paths += old_regular_files(os.path.join(base, "provider"), cutoff)
+    return [mk("t3-logs-old", "safe", "T3 logs older than 3 days (rotated traces + old provider logs)", paths,
+               note="Diagnostic logs; not needed for app state.")]
+
+
+@rule
+def r_t3_scratch(want):
+    if not want("t3-scratch-old"):
+        return []
+    base = e("~/.t3/scratch")
+    cutoff = time.time() - 7 * DAY
+    cwd = os.path.realpath(os.getcwd())
+    paths = []
+    try:
+        names = os.listdir(base)
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(base, n)
+        rp = os.path.realpath(p)
+        if cwd == rp or cwd.startswith(rp + os.sep):
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if st.st_mtime < cutoff and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            paths.append(p)
+    return [mk("t3-scratch-old", "safe", "Old T3 thread scratch dirs (>7 days; current session excluded)", paths,
+               note="Scratch working dirs of old T3 threads.")]
+
+
+@rule
+def r_lode_tmp(want):
+    if not want("lode-tmp"):
+        return []
+    cwd = os.path.realpath(os.getcwd())
+    paths = [p for p in find_lode_tmp([e("~/code"), e("~/.t3/worktrees")])
+             if not (cwd == p or cwd.startswith(p + os.sep))]
+    return [mk("lode-tmp", "safe", "lode scratch output dirs (lode/tmp)", paths, action="rm",
+               note="Scratch outputs; regenerated by re-running lode. Syncthing-shared folders propagate the deletion unless ignored.")]
+
+
+@rule
+def r_stale_next(want):
+    if not want("stale-next"):
+        return []
+    nexts = find_next_dirs([e("~/code"), e("~/.t3/worktrees")])
+    active = next_running_projects()
+    cwd = os.path.realpath(os.getcwd())
+    stale, skipped = [], []
+    for n in nexts:
+        proj = os.path.dirname(n)
+        if overlaps(proj, active) or cwd == proj or cwd.startswith(proj + os.sep):
+            skipped.append(proj)
+        else:
+            stale.append(n)
+    note = "No dev/build server uses these; `next build`/`next dev` recreates them."
+    if skipped:
+        note += " Active, skipped: " + ", ".join(short(p) for p in skipped) + "."
+    return [mk("stale-next", "rebuildable", "Stale Next.js build output (.next)", stale, action="rm",
+               note=note, extra={"skipped_active": skipped})]
+
+
+@rule
+def r_old_claude(want):
+    if not want("old-claude-versions"):
+        return []
+    link = e("~/.local/bin/claude")
+    active_real = os.path.realpath(link) if os.path.lexists(link) else None
+    active = os.path.basename(active_real) if active_real else None
+    vdir = e("~/.local/share/claude/versions")
+    vreal = os.path.realpath(vdir)
+    bundles = os.path.join(vdir, "bundles")
+    paths = []
+
+    def add(p):
+        if p not in paths:
+            paths.append(p)
+
+    try:
+        names = sorted(os.listdir(vdir))
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(vdir, n)
+        if n == "bundles" and os.path.isdir(p) and not os.path.islink(p):
+            try:
+                bnames = sorted(os.listdir(p))
+            except OSError:
+                bnames = []
+            for b in bnames:
+                bp = os.path.join(p, b)
+                if b.split("@")[0] == active:
+                    continue
+                if active_real and os.path.realpath(bp) == active_real:
+                    continue
+                if os.path.isdir(bp) and not os.path.islink(bp):
+                    add(bp)
+            continue
+        if os.path.islink(p):
+            target = os.path.realpath(p)
+            if active_real and target == active_real:
+                continue
+            add(p)
+            if target.startswith(vreal + os.sep) and target != active_real:
+                rel = target[len(vreal) + 1:].split(os.sep)
+                if len(rel) >= 2 and rel[0] == "bundles":
+                    add(os.path.join(bundles, rel[1]))
+        elif os.path.isdir(p):
+            if active_real and os.path.realpath(p) == active_real:
+                continue
+            add(p)
+        elif os.path.isfile(p):
+            if active_real and os.path.realpath(p) == active_real:
+                continue
+            add(p)
+    return [mk("old-claude-versions", "rebuildable", "Old Claude Code builds (active: %s)" % (active or "?"), paths,
+               action="rm", note="Older version symlinks and their bundle dirs; the active target is never included.")]
+
+
+@rule
+def r_old_codex(want):
+    if not want("old-codex-releases"):
+        return []
+    base = e("~/.codex/packages/app-server-daemon/releases")
+    cur = e("~/.codex/packages/app-server-daemon/current")
+    active = os.path.basename(os.path.realpath(cur)) if os.path.lexists(cur) else None
+    paths = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(base, n)
+        if n != "current" and n != active and os.path.isdir(p) and not os.path.islink(p):
+            paths.append(p)
+    return [mk("old-codex-releases", "rebuildable", "Old Codex app-server daemon releases (current: %s)" % (active or "?"),
+               paths, action="rm", note="Startup follows the `current` symlink; the updater re-fetches if ever needed.")]
+
+
+@rule
+def r_rust_toolchains(want):
+    if not want("rust-toolchain-"):
+        return []
+    base = e("~/.rustup/toolchains")
+    default = None
+    try:
+        with open(e("~/.rustup/settings.toml"), "r") as fh:
+            m = re.search(r'default_toolchain\s*=\s*"([^"]+)"', fh.read())
+            if m:
+                default = m.group(1)
+    except OSError:
+        pass
+    rustup = e("~/.cargo/bin/rustup")
+    items = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join(base, n)
+        if n == default or not os.path.isdir(p) or os.path.islink(p):
+            continue
+        items.append(mk("rust-toolchain-" + n, "rebuildable", "Unused Rust toolchain %s (default: %s)" % (n, default or "?"),
+                        [p], action="cmd", cmd=[rustup, "toolchain", "uninstall", n],
+                        note="Not the default toolchain; a project pinning it re-downloads it."))
+    return items
+
+
+@rule
+def r_codex_cache(want):
+    if not want("codex-cache"):
+        return []
+    names = running_basenames()
+    blocked = "Codex is running - quit it first" if codex_running(names) else None
+    return [mk("codex-cache", "safe", "Codex cache (plugin catalog etc.)", [e("~/.codex/cache")], action="clear",
+               blocked=blocked, note="Regenerable cache; re-downloaded on next use.")]
+
+
+@rule
+def r_npm(want):
+    items = []
+    if want("npm-npx"):
+        items.append(mk("npm-npx", "safe", "npm npx cache (~/.npm/_npx)", [e("~/.npm/_npx")], action="clear",
+                        note="npx package cache; re-downloaded when needed."))
+    if want("npm-cacache"):
+        items.append(mk("npm-cacache", "safe", "npm package cache (~/.npm/_cacache)", [e("~/.npm/_cacache")], action="clear",
+                        note="Content-addressed npm cache; re-downloaded on next install."))
+    return items
+
+
+@rule
+def r_pkg_caches(want):
+    specs = [
+        ("pnpm-cache", "safe", "pnpm metadata cache (~/Library/Caches/pnpm)", "~/Library/Caches/pnpm",
+         "Cache; re-downloaded on next install.", "clear", "pnpm-cache"),
+        ("uv-cache", "safe", "uv (Python) package cache (~/.cache/uv)", "~/.cache/uv",
+         "Wheels are re-downloaded/rebuilt on next uv run.", "clear", "uv-cache"),
+        ("homebrew-cache", "safe", "Homebrew download cache (~/Library/Caches/Homebrew)", "~/Library/Caches/Homebrew",
+         "Bottles are re-downloaded on next install.", "clear", "homebrew-cache"),
+        ("pip-cache", "safe", "pip cache (~/Library/Caches/pip)", "~/Library/Caches/pip",
+         "Wheels re-download on next install.", "clear", "pip-cache"),
+        ("yarn-cache", "safe", "Yarn cache (~/Library/Caches/Yarn)", "~/Library/Caches/Yarn",
+         "Packages re-download on next install.", "clear", "yarn-cache"),
+        ("bun-cache", "safe", "Bun install cache (~/.bun/install/cache)", "~/.bun/install/cache",
+         "Packages re-download on next install.", "clear", "bun-cache"),
+        ("clojure-lsp-cache", "safe", "clojure-lsp analysis cache (~/.cache/clojure-lsp)", "~/.cache/clojure-lsp",
+         "Rebuilds on next clojure-lsp start.", "clear", "clojure-lsp-cache"),
+    ]
+    items = []
+    for item_id, tier, title, path, note, action, key in specs:
+        if want(key):
+            items.append(mk(item_id, tier, title, [e(path)], action=action, note=note))
+    return items
+
+
+@rule
+def r_pnpm_store_old(want):
+    if not want("pnpm-store-old"):
+        return []
+    store = e("~/Library/pnpm/store")
+    try:
+        vers = [n for n in os.listdir(store)
+                if re.match(r"^v\d+$", n) and os.path.isdir(os.path.join(store, n))
+                and not os.path.islink(os.path.join(store, n))]
+    except OSError:
+        return []
+    nonempty = []
+    for v in vers:
+        try:
+            if len(os.listdir(os.path.join(store, v))) > 0:
+                nonempty.append(v)
+        except OSError:
+            pass
+    if len(nonempty) < 2:
+        return []
+    active = max(nonempty, key=lambda v: int(v[1:]))
+    paths = [os.path.join(store, v) for v in nonempty if v != active]
+    return [mk("pnpm-store-old", "safe", "Old pnpm store versions (current: %s)" % active, paths, action="rm",
+               note="Content-addressed store of an older pnpm; current pnpm uses %s." % active)]
+
+
+def pnpm_candidates():
+    """pnpm commands that might own the big store (PATH pnpm, vite-plus pnpm, corepack pnpm 11+)."""
+    out = []
+    w = shutil.which("pnpm")
+    if w:
+        out.append([w])
+    vp = e("~/.local/share/vite-plus/fallback-bin/pnpm")
+    if os.path.exists(vp):
+        out.append([vp])
+    node = None
+    for pat in ("~/.nvm/versions/node/v24*/bin/node", "~/.nvm/versions/node/v22*/bin/node"):
+        hits = sorted(glob.glob(e(pat)))
+        if hits:
+            node = hits[-1]
+            break
+    if not node:
+        node = shutil.which("node")
+    if node:
+        for cjs in sorted(glob.glob(e("~/.cache/node/corepack/v1/pnpm/*/bin/pnpm.cjs"))):
+            out.append([node, cjs])
+    return out
+
+
+@rule
+def r_pnpm_prune(want):
+    if not want("pnpm-store-prune"):
+        return []
+    store = e("~/Library/pnpm/store")
+    try:
+        vers = [n for n in os.listdir(store)
+                if re.match(r"^v\d+$", n) and os.path.isdir(os.path.join(store, n))]
+    except OSError:
+        return []
+    sized = []
+    for v in vers:
+        m = measure([os.path.join(store, v)])
+        if m["physical"] > 0:
+            sized.append((m["physical"], v))
+    if not sized:
+        return []
+    sized.sort(reverse=True)
+    big_bytes, big_v = sized[0]
+    big_real = os.path.realpath(os.path.join(store, big_v))
+    for cmd in pnpm_candidates():
+        rc, out, _ = run(cmd + ["store", "path"], timeout=20)
+        if rc != 0 or not out.strip():
+            continue
+        try:
+            sp = os.path.realpath(out.strip().splitlines()[-1])
+        except Exception:  # noqa: BLE001
+            continue
+        if sp == big_real:
+            return [mk("pnpm-store-prune", "safe",
+                       "pnpm store prune (%s, store %s): drop unreferenced packages" % (big_v, fmt_bytes(big_bytes)),
+                       action="cmd", cmd=cmd + ["store", "prune"], force=True,
+                       note="Only removes packages no project references; keeps everything in use. Freed space is measured from df after the run.")]
+    return []
+
+
+@rule
+def r_google_updater(want):
+    if not want("google-updater-cache"):
+        return []
+    return [mk("google-updater-cache", "safe", "Google updater component cache (crx_cache)",
+               [e("~/Library/Application Support/Google/GoogleUpdater/crx_cache")], action="clear",
+               note="Chrome component updater downloads; re-downloaded when needed.")]
+
+
+@rule
+def r_spotify(want):
+    if not want("spotify-cache"):
+        return []
+    names = running_basenames()
+    blocked = "Spotify is running - quit it first" if "Spotify" in names else None
+    paths = [e("~/Library/Caches/com.spotify.client"), e("~/Library/Application Support/Spotify/PersistentCache")]
+    return [mk("spotify-cache", "safe", "Spotify caches (HTTP cache + PersistentCache)", paths, action="clear",
+               blocked=blocked, note="Rebuilds on next launch.")]
+
+
+@rule
+def r_slack(want):
+    if not want("slack-cache"):
+        return []
+    names = running_basenames()
+    blocked = "Slack is running - quit it first" if "Slack" in names else None
+    base = e("~/Library/Application Support/Slack")
+    paths = [os.path.join(base, n) for n in ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache")]
+    paths = [p for p in paths if os.path.isdir(p) and not os.path.islink(p)]
+    return [mk("slack-cache", "safe", "Slack Electron caches (Cache, Code Cache, GPU caches)", paths, action="clear",
+               blocked=blocked, note="Rebuilds on next launch; cookies/local storage untouched.")]
+
+
+@rule
+def r_chrome(want):
+    if not want("chrome-cache"):
+        return []
+    names = running_basenames()
+    blocked = "Google Chrome is running - quit it first" if "Google Chrome" in names else None
+    paths = [e("~/Library/Caches/Google/Chrome"), e("~/Library/Caches/Google/Chrome-headless")]
+    return [mk("chrome-cache", "safe", "Chrome HTTP cache (~/Library/Caches/Google/Chrome)", paths, action="clear",
+               blocked=blocked, note="Rebuilds on next launch; profiles untouched.")]
+
+
+@rule
+def r_raycast(want):
+    if not want("raycast-updates"):
+        return []
+    return [mk("raycast-updates", "safe", "Raycast old update downloads",
+               [e("~/Library/Application Support/com.raycast.macos/Updates")], action="clear",
+               note="Old updater payloads; Raycast re-downloads if needed.")]
+
+
+@rule
+def r_wallpaper(want):
+    if not want("wallpaper-aerials"):
+        return []
+    return [mk("wallpaper-aerials", "safe", "macOS wallpaper aerial videos (re-download on demand)",
+               [e("~/Library/Application Support/com.apple.wallpaper/aerials")], action="clear",
+               note="Apple re-downloads the aerial video when macOS needs it.")]
+
+
+@rule
+def r_whatsapp_sparkle(want):
+    if not want("whatsapp-sparkle"):
+        return []
+    return [mk("whatsapp-sparkle", "safe", "WhatsApp Sparkle updater staging",
+               [e("~/Library/Caches/net.whatsapp.WhatsApp/org.sparkle-project.Sparkle")], action="clear",
+               note="Updater staging; WhatsApp re-downloads updates.")]
+
+
+@rule
+def r_clang_cache(want):
+    if not want("clang-modulecache"):
+        return []
+    d = darwin_cache_dir()
+    if not d:
+        return []
+    return [mk("clang-modulecache", "safe", "Clang module cache (DARWIN_USER_CACHE_DIR/clang/ModuleCache)",
+               [os.path.join(d, "clang", "ModuleCache")], action="clear",
+               note="Rebuilds on next compile.")]
+
+
+@rule
+def r_t3_caches(want):
+    items = []
+    if want("t3-caches-npm"):
+        items.append(mk("t3-caches-npm", "safe", "T3 npm cache for agent CLIs (~/.t3/caches/npm)",
+                        [e("~/.t3/caches/npm")], action="clear",
+                        note="T3 re-downloads agent CLI packages when needed."))
+    if want("t3-worktree-checkouts"):
+        items.append(mk("t3-worktree-checkouts", "rebuildable", "T3 cached git checkouts for worktrees",
+                        [e("~/.t3/caches/worktree-checkouts")], action="clear",
+                        note="T3 re-fetches when creating new worktrees."))
+    return items
+
+
+@rule
+def r_t3_tools_old(want):
+    if not want("t3-tools-old"):
+        return []
+    base = e("~/.t3/tools")
+    paths = []
+    try:
+        tools = os.listdir(base)
+    except OSError:
+        tools = []
+    for tool in tools:
+        tdir = os.path.join(base, tool)
+        if not os.path.isdir(tdir):
+            continue
+        try:
+            vers = [n for n in os.listdir(tdir) if re.match(r"^[\d.]+$", n)
+                    and os.path.isdir(os.path.join(tdir, n))]
+        except OSError:
+            continue
+        if len(vers) >= 2:
+            vers.sort(key=lambda v: [int(x) for x in v.split(".")])
+            paths += [os.path.join(tdir, v) for v in vers[:-1]]
+    return [mk("t3-tools-old", "safe", "Old T3 tool versions (cloudflared etc.)", paths, action="rm",
+               note="T3 re-downloads the tool version it needs.")]
+
+
+@rule
+def r_playwright(want):
+    if not want("playwright-cache"):
+        return []
+    return [mk("playwright-cache", "rebuildable", "Playwright browser revisions (~/Library/Caches/ms-playwright)",
+               [e("~/Library/Caches/ms-playwright")], action="clear",
+               note="Re-downloaded on next `playwright install`; check no project pins these revisions.")]
+
+
+@rule
+def r_gradle_cargo(want):
+    items = []
+    if want("gradle-caches"):
+        items.append(mk("gradle-caches", "rebuildable", "Gradle dependency cache (~/.gradle/caches)",
+                        [e("~/.gradle/caches")], action="clear",
+                        note="Next Android build re-downloads dependencies."))
+    if want("cargo-registry"):
+        items.append(mk("cargo-registry", "rebuildable", "Cargo registry cache (~/.cargo/registry)",
+                        [e("~/.cargo/registry")], action="clear",
+                        note="Next cargo build re-downloads crates."))
+    return items
+
+
+@rule
+def r_xcode(want):
+    if not want("xcode-deriveddata"):
+        return []
+    return [mk("xcode-deriveddata", "rebuildable", "Xcode DerivedData",
+               [e("~/Library/Developer/Xcode/DerivedData")], action="clear",
+               note="Xcode rebuilds it.")]
+
+
+# ---- your call: user data / apps -----------------------------------------
+
+@rule
+def r_downloads(want):
+    if not want("downloads-old"):
+        return []
+    base = e("~/Downloads")
+    cutoff = time.time() - 10 * DAY
+    exts = (".dmg", ".pkg", ".iso", ".zip", ".apk", ".msi", ".exe", ".tar.gz", ".tgz", ".xip")
+    paths = []
+    try:
+        names = os.listdir(base)
+    except OSError:
+        names = []
+    for n in names:
+        if not n.lower().endswith(exts):
+            continue
+        p = os.path.join(base, n)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+            paths.append(p)
+    return [mk("downloads-old", "call", "Downloads: installers/archives older than 10 days", paths, action="rm",
+               note="Old downloads; check the names before deleting.")]
+
+
+@rule
+def r_codex_sessions(want):
+    if not want("codex-sessions-old"):
+        return []
+    base = e("~/.codex/sessions")
+    cutoff = time.time() - 30 * DAY
+    paths = []
+    for dp, _dns, fns in os.walk(base, onerror=lambda _e: None):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                paths.append(p)
+    return [mk("codex-sessions-old", "call", "Codex session rollouts older than 30 days", paths, action="rm",
+               note="Deleting rollouts makes those sessions unavailable to resume; state DB rows stay stale. Only if old Codex history is not needed.")]
+
+
+@rule
+def r_claude_transcripts(want):
+    if not want("claude-transcripts-old"):
+        return []
+    base = e("~/.claude/projects")
+    cutoff = time.time() - 14 * DAY
+    paths = []
+    count = 0
+    try:
+        projs = sorted(os.listdir(base))
+    except OSError:
+        projs = []
+    for proj in projs:
+        pdir = os.path.join(base, proj)
+        if not os.path.isdir(pdir) or os.path.islink(pdir):
+            continue
+        try:
+            names = os.listdir(pdir)
+        except OSError:
+            continue
+        for n in names:
+            if not n.endswith(".jsonl"):
+                continue
+            p = os.path.join(pdir, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+                continue
+            sid = n[:-6]
+            paths.append(p)
+            count += 1
+            sdir = os.path.join(pdir, sid)
+            if os.path.isdir(sdir) and not os.path.islink(sdir):
+                paths.append(sdir)
+            fh = e("~/.claude/file-history/" + sid)
+            if os.path.isdir(fh) and not os.path.islink(fh):
+                paths.append(fh)
+    return [mk("claude-transcripts-old", "call", "Claude Code transcripts older than 14 days (%d sessions)" % count,
+               paths, action="rm",
+               note="Loses resume/rewind for those sessions. Pairs each transcript with its tool-results/subagents folder and file-history. Memory folders untouched.")]
+
+
+@rule
+def r_android(want):
+    items = []
+    if want("android-ndk"):
+        base = e("~/Library/Android/sdk/ndk")
+        try:
+            paths = [os.path.join(base, n) for n in os.listdir(base) if os.path.isdir(os.path.join(base, n))]
+        except OSError:
+            paths = []
+        items.append(mk("android-ndk", "call", "Android NDK versions", paths, action="rm",
+                        note="React Native / native Android builds re-download it."))
+    if want("android-avd"):
+        base = e("~/.android/avd")
+        try:
+            paths = [os.path.join(base, n) for n in os.listdir(base) if n.endswith(".avd")]
+        except OSError:
+            paths = []
+        items.append(mk("android-avd", "call", "Android emulator AVDs", paths, action="rm",
+                        note="Emulator app state (installed APKs, data) is lost; a new AVD can be created from the system image."))
+    return items
+
+
+@rule
+def r_simulator(want):
+    if not want("simulator-devices"):
+        return []
+    base = e("~/Library/Developer/CoreSimulator/Devices")
+    try:
+        paths = [os.path.join(base, n) for n in os.listdir(base) if os.path.isdir(os.path.join(base, n))]
+    except OSError:
+        paths = []
+    return [mk("simulator-devices", "call", "iOS simulator devices", paths, action="manual",
+               note="App state; delete with `xcrun simctl delete <UUID>` (DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer).")]
+
+
+@rule
+def r_container(want):
+    if not want("container-data"):
+        return []
+    return [mk("container-data", "call", "Apple container data (images, kernels, snapshots)",
+               [e("~/Library/Application Support/com.apple.container")], action="manual",
+               note="Check `container ls -a` / `container system df`; delete stopped containers, snapshots and unused images with the container CLI.")]
+
+
+@rule
+def r_worktrees(want):
+    if not want("worktrees"):
+        return []
+    paths = []
+    base = e("~/.t3/worktrees")
+    try:
+        for repo in os.listdir(base):
+            rdir = os.path.join(base, repo)
+            if not os.path.isdir(rdir):
+                continue
+            try:
+                for wt in os.listdir(rdir):
+                    p = os.path.join(rdir, wt)
+                    if wt == "node_modules" or wt.startswith("."):
+                        continue
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        paths.append(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    # .claude/worktrees inside repos
+    for root in (e("~/code"),):
+        for dp, dns, _ in os.walk(root, topdown=True, onerror=lambda _e: None):
+            depth = dp[len(root):].count(os.sep)
+            if depth >= 6:
+                dns[:] = []
+                continue
+            if ".claude" in dns:
+                w = os.path.join(dp, ".claude", "worktrees")
+                if os.path.isdir(w) and not os.path.islink(w):
+                    try:
+                        for wt in os.listdir(w):
+                            p = os.path.join(w, wt)
+                            if wt == "node_modules" or wt.startswith("."):
+                                continue
+                            if os.path.isdir(p) and not os.path.islink(p):
+                                paths.append(p)
+                    except OSError:
+                        pass
+            for skip in ("node_modules", ".git", ".next"):
+                if skip in dns:
+                    dns.remove(skip)
+    total, per, _, _ = measure_items(paths)
+    if not total:
+        return []
+    rows = sorted(({"path": p, "bytes": per.get(p, 0)} for p in paths), key=lambda r: -r["bytes"])
+    return [{"id": "worktrees", "tier": "call", "title": "Agent worktrees (~/.t3/worktrees, .claude/worktrees)",
+             "bytes": total, "allocated": 0, "files": 0, "paths": paths, "action": "manual",
+             "note": "Check git status / PR / running servers before removing any; archive T3 threads to let T3 clean them up.",
+             "worktrees": rows}]
+
+
+@rule
+def r_trash(want):
+    if not want("trash"):
+        return []
+    return [mk("trash", "call", "Trash (~/.Trash)", [e("~/.Trash")], action="clear",
+               note="Emptying the Trash is irreversible. Finder delete alone frees nothing until this is emptied.")]
+
+
+# ---- keep: never proposed -------------------------------------------------
+
+@rule
+def r_keep(want):
+    specs = [
+        ("steam", "Steam (user plays Stardew Valley)", ["~/Library/Application Support/Steam"]),
+        ("ardia-cache", "Ardia browser cache (keep unless explicitly approved)", ["~/Library/Caches/com.ardia.browser"]),
+        ("codex-runtimes", "Codex runtimes + .tmp (config.toml marketplaces point here)",
+         ["~/.cache/codex-runtimes", "~/.codex/.tmp"]),
+        ("huggingface", "Hugging Face cache (CLIP model jev uses)", ["~/.cache/huggingface"]),
+        ("nvim-state", "nvim state (swap/undo may hold unsaved edits)", ["~/.local/state/nvim"]),
+        ("t3-providers", "T3 provider bundles", ["~/.t3/userdata/providers"]),
+        ("hermes", "Hermes gateway (live service)", ["~/.hermes"]),
+    ]
+    items = []
+    for item_id, title, paths in specs:
+        if not want(item_id):
+            continue
+        paths = [e(p) for p in paths if os.path.exists(e(p))]
+        if not paths:
+            continue
+        items.append(mk(item_id, "keep", title, paths, action="keep", note="Kept on purpose.", force=True))
+    if want("whatsapp-media"):
+        wp = e("~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Message/Media")
+        readable = os.path.isdir(wp)
+        m = measure([wp]) if readable else {"physical": 0, "allocated": 0, "files": 0}
+        note = "Never rm. Use wa-stash / wa-review to purge per chat."
+        if not readable:
+            note = "Not readable (needs Full Disk Access for the terminal/T3). Never rm - use wa-stash."
+        items.append({"id": "whatsapp-media", "tier": "keep", "title": "WhatsApp media (wa-stash only)",
+                      "bytes": m["physical"], "allocated": m.get("allocated", 0), "files": m.get("files", 0),
+                      "paths": [wp], "action": "keep", "note": note})
+    return items
+
+
+# --------------------------------------------------------------------------
+# rule evaluation
+# --------------------------------------------------------------------------
+
+def evaluate(ids=None):
+    if ids is None:
+        want = lambda _i: True  # noqa: E731
+    else:
+        ids = set(ids)
+        want = lambda i: i in ids or (i.endswith("-") and any(x.startswith(i) for x in ids))  # noqa: E731
+    items = []
+    for fn in RULES:
+        try:
+            res = fn(want) or []
+        except Exception as ex:  # noqa: BLE001
+            sys.stderr.write("mac-clean: rule %s failed: %s\n" % (fn.__name__, ex))
+            res = []
+        items += [it for it in res if it]
+    return items
+
+
+def sort_items(items):
+    order = {t: i for i, t in enumerate(TIERS)}
+    return sorted(items, key=lambda it: (order.get(it["tier"], 9), -it["bytes"], it["id"]))
+
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+
+def cmd_status(args):
+    host, osv = host_info()
+    d = disk_info()
+    sw = swap_info()
+    up = uptime_seconds()
+    fda = tcc_probe()
+    data = {"version": VERSION, "host": host, "os": osv, "time": time.strftime("%Y-%m-%d %H:%M"),
+            "disk": d, "swap": sw, "uptime": up, "fda": fda}
+    if args.json:
+        print(json.dumps(data))
+        return 0
+    print("%s (%s) · %s" % (host, osv, data["time"]))
+    print("disk  %s free / %s (%d%% used) · swap %s used · uptime %s" % (
+        fmt_gib(d["free"]), fmt_gib(d["total"]), d["percent"], fmt_gib(sw["used"]), fmt_uptime(up)))
+    if fda["granted"]:
+        print("FDA   yes")
+    else:
+        print("FDA   no - unreadable: %s" % ", ".join(fda["denied"]))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# scan
+# --------------------------------------------------------------------------
+
+def cmd_scan(args):
+    host, osv = host_info()
+    d = disk_info()
+    sw = swap_info()
+    up = uptime_seconds()
+    fda = tcc_probe()
+    items = evaluate()
+    tiers = TIERS
+    if args.tier:
+        tiers = [t.strip() for t in args.tier.split(",") if t.strip() in TIERS]
+    if args.no_keep:
+        tiers = [t for t in tiers if t != "keep"]
+    items = [it for it in items if it["tier"] in tiers]
+    items = sort_items(items)
+    totals = {t: sum(it["bytes"] for it in items if it["tier"] == t) for t in TIERS}
+    data = {"version": VERSION, "host": host, "os": osv, "time": time.strftime("%Y-%m-%d %H:%M"),
+            "disk": d, "swap": sw, "uptime": up, "fda": fda, "items": items, "totals": totals}
+    if args.json:
+        print(json.dumps(data, indent=1))
+        return 0
+    print("%s (%s) · %s" % (host, osv, data["time"]))
+    print("disk %s free / %s (%d%% used) · swap %s used · uptime %s" % (
+        fmt_gib(d["free"]), fmt_gib(d["total"]), d["percent"], fmt_gib(sw["used"]), fmt_uptime(up)))
+    if not fda["granted"]:
+        print("FDA  no - unreadable: %s" % ", ".join(fda["denied"]))
+    labels = {
+        "safe": "SAFE - pure cache/scratch, regenerates",
+        "rebuildable": "REBUILDABLE - costs a redownload or rebuild",
+        "call": "YOUR CALL - user data/apps, ask first",
+        "keep": "KEEP - not proposed",
+    }
+    for tier in tiers:
+        rows = [it for it in items if it["tier"] == tier]
+        print("")
+        print("%s  (total %s)" % (labels[tier], fmt_bytes(totals[tier])))
+        if not rows:
+            print("  (nothing found)")
+            continue
+        if tier == "keep":
+            parts = []
+            for it in rows:
+                parts.append("%s %s" % (it["id"], fmt_bytes(it["bytes"]) if it["bytes"] else "n/a"))
+            print("  " + " · ".join(parts))
+            for it in rows:
+                if it.get("note") and it["id"] == "whatsapp-media":
+                    print("  %s: %s" % (it["id"], it["note"]))
+            continue
+        w = max(18, max(len(it["id"]) for it in rows) + 2)
+        for it in rows:
+            flags = []
+            if it.get("blocked"):
+                flags.append("BLOCKED: " + it["blocked"])
+            if it["action"] == "manual":
+                flags.append("manual")
+            elif it["action"] == "cmd":
+                flags.append("cmd")
+            size = fmt_bytes(it["bytes"]) if it["bytes"] else "-"
+            line = "  %-*s %8s  %s" % (w, it["id"], size, it["title"])
+            if flags:
+                line += "  [" + "; ".join(flags) + "]"
+            print(line)
+            if it.get("note"):
+                print("  %-*s %8s  %s" % (w, "", "", it["note"]))
+        if tier in ("safe", "rebuildable"):
+            print("  -> mac-clean clean --tier %s --yes   (or list ids)" % tier)
+    print("")
+    print("clone-aware physical sizes. discover more: mac-clean discover [PATH]")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# discover
+# --------------------------------------------------------------------------
+
+def cmd_discover(args):
+    base = os.path.realpath(os.path.expanduser(args.path or HOME))
+    if not os.path.isdir(base):
+        sys.stderr.write("mac-clean: not a directory: %s\n" % base)
+        return 2
+    try:
+        names = sorted(os.listdir(base))
+    except OSError as ex:
+        sys.stderr.write("mac-clean: cannot list %s: %s\n" % (base, ex))
+        return 2
+    children = [os.path.join(base, n) for n in names]
+    total, per, _, _ = measure_items(children)
+    rows = [{"path": p, "bytes": per.get(p, 0)} for p in children if per.get(p, 0) > 0]
+    rows.sort(key=lambda r: -r["bytes"])
+    top = rows[:args.top] if args.top else rows
+    if args.json:
+        print(json.dumps({"path": base, "total": total, "children": top}, indent=1))
+        return 0
+    print("%s  total %s (physical, clones counted once)" % (short(base), fmt_bytes(total)))
+    for r in top:
+        print("  %9s  %s" % (fmt_bytes(r["bytes"]), short(r["path"])))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# clean
+# --------------------------------------------------------------------------
+
+DENY_CLEAR = set(os.path.join(HOME, p) for p in [
+    "", "Library", "Library/Caches", "Library/Application Support",
+    "Library/Application Support/Google", "Library/Application Support/Spotify",
+    "Library/Application Support/com.apple.wallpaper", "Library/Application Support/com.raycast.macos",
+    "Library/Application Support/Slack", "Library/Application Support/Steam",
+    "Library/Developer", "Library/Developer/Xcode", "Library/Developer/CoreSimulator",
+    "Library/Logs", "Library/Containers", "Library/Group Containers",
+    "Library/pnpm", "Library/pnpm/store", "Library/Android", "Library/Android/sdk",
+    ".t3", ".t3/userdata", ".t3/userdata/logs", ".t3/caches", ".t3/scratch", ".t3/tools", ".t3/worktrees",
+    ".npm", ".cache", ".local", ".local/share", ".local/state", ".codex", ".claude",
+    ".rustup", ".rustup/toolchains", ".gradle", ".android", ".android/avd",
+    "code", "Downloads", "Documents", "Desktop",
+])
+
+
+def allowed_roots():
+    roots = [HOME]
+    d = darwin_cache_dir()
+    if d:
+        roots.append(os.path.realpath(d))
+    return roots
+
+
+def check_target(path, clear=False):
+    """Return (ok, reason). Refuses anything outside $HOME / user cache, too shallow, protected, or cwd."""
+    if not path:
+        return False, "empty path"
+    ap = os.path.abspath(path)
+    cwd = os.path.realpath(os.getcwd())
+    roots = allowed_roots()
+    if os.path.islink(ap):
+        parent = os.path.realpath(os.path.dirname(ap))
+        if any(parent == r or parent.startswith(r + os.sep) for r in roots):
+            return True, ""
+        return False, "symlink outside allowed roots"
+    rp = os.path.realpath(ap)
+    ok_root = None
+    for r in roots:
+        if rp == r:
+            return False, "refusing to touch root %s" % short(r)
+        if rp.startswith(r + os.sep):
+            ok_root = r
+    if not ok_root:
+        return False, "outside allowed roots"
+    rel = os.path.relpath(rp, ok_root)
+    depth = len([x for x in rel.split(os.sep) if x])
+    if clear:
+        if depth < 1:
+            return False, "too shallow"
+        if rp in DENY_CLEAR:
+            return False, "protected directory"
+    else:
+        if depth < 2:
+            return False, "too shallow (%d)" % depth
+    if cwd == rp or cwd.startswith(rp + os.sep):
+        return False, "contains current working directory"
+    if (HOME + os.sep).startswith(rp + os.sep):
+        return False, "ancestor of home"
+    return True, ""
+
+
+def remove_path(path):
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+def execute_item(it, dry_run):
+    """Returns dict with keys: id, ok, bytes, paths, skipped?, error?, output?"."""
+    item_id = it["id"]
+    res = {"id": item_id, "action": it["action"], "ok": True, "bytes": 0, "paths": len(it.get("paths", []))}
+    if it.get("blocked"):
+        res.update(ok=True, skipped=it["blocked"])
+        return res
+    action = it["action"]
+    if action in ("manual", "keep"):
+        res.update(ok=True, skipped="manual action - not auto-deletable")
+        return res
+    if dry_run:
+        res["would_bytes"] = it["bytes"]
+        res["dry_run"] = True
+        return res
+    if action == "cmd":
+        cmd = it.get("cmd") or []
+        if not cmd:
+            res.update(ok=False, error="no command")
+            return res
+        rc, out, err = run(cmd, timeout=900)
+        tail = "\n".join((out or "").strip().splitlines()[-6:])
+        res["output"] = tail
+        if rc != 0:
+            res.update(ok=False, error=(err or out or "exit %d" % rc).strip()[-400:])
+        return res
+    # rm / clear
+    removed = 0
+    errors = []
+    for path in it.get("paths", []):
+        if not os.path.lexists(path):
+            continue
+        ok, reason = check_target(path, clear=(action == "clear"))
+        if not ok:
+            errors.append("%s: refused (%s)" % (short(path), reason))
+            continue
+        try:
+            if action == "clear" and os.path.isdir(path) and not os.path.islink(path):
+                m = measure([path])
+                removed += m["physical"]
+                for n in os.listdir(path):
+                    child = os.path.join(path, n)
+                    try:
+                        remove_path(child)
+                    except OSError as ex:
+                        errors.append("%s: %s" % (short(child), ex))
+            else:
+                m = measure([path])
+                removed += m["physical"]
+                remove_path(path)
+        except OSError as ex:
+            errors.append("%s: %s" % (short(path), ex))
+    res["bytes"] = removed
+    if errors:
+        res.update(ok=len(errors) < len(it.get("paths", [])) or removed > 0, errors=errors[:8])
+    return res
+
+
+def cmd_clean(args):
+    ids = list(args.ids or [])
+    tier = args.tier
+    if tier in ("call", "keep"):
+        sys.stderr.write("mac-clean: tier '%s' requires explicit item ids (ask the user first)\n" % tier)
+        return 2
+    if not ids and not tier:
+        sys.stderr.write("mac-clean: clean needs item ids or --tier safe|rebuildable\n")
+        return 2
+    if ids:
+        items = evaluate(ids)
+        found = set(it["id"] for it in items)
+        missing = [i for i in ids if i not in found]
+        if tier:
+            extra = [it for it in evaluate() if it["tier"] == tier and it["id"] not in found]
+            items += extra
+        if missing:
+            sys.stderr.write("mac-clean: nothing to clean for: %s\n" % ", ".join(missing))
+    else:
+        items = [it for it in evaluate() if it["tier"] == tier]
+    items = sort_items(items)
+    dry_run = not args.yes
+    before = disk_info()
+    results = []
+    for it in items:
+        r = execute_item(it, dry_run)
+        r["tier"] = it["tier"]
+        r["title"] = it["title"]
+        results.append(r)
+    after = disk_info() if not dry_run else before
+    if dry_run:
+        freed_measured = sum(r.get("would_bytes", 0) for r in results)
+    else:
+        freed_measured = sum(r.get("bytes", 0) for r in results)
+    out = {"version": VERSION, "dry_run": dry_run, "tier": tier, "ids": ids,
+           "before": before, "after": after, "freed_measured": freed_measured,
+           "df_delta": after["free"] - before["free"], "results": results}
+    if not dry_run:
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(AUDIT_LOG, "a") as fh:
+                fh.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "host": host_info()[0],
+                                     "ids": [r["id"] for r in results if r.get("ok") and not r.get("skipped")],
+                                     "freed_measured": freed_measured,
+                                     "df_delta": out["df_delta"]}) + "\n")
+        except OSError:
+            pass
+    if args.json:
+        print(json.dumps(out, indent=1))
+        return 0 if all(r.get("ok", True) for r in results) else 1
+    if dry_run:
+        print("DRY RUN - nothing deleted. Re-run with --yes to execute.")
+    for r in results:
+        if r.get("skipped"):
+            print("  skip  %-28s %s" % (r["id"], r["skipped"]))
+            continue
+        if r.get("dry_run"):
+            if r["action"] == "cmd":
+                print("  would %-28s %9s  (%s)" % (r["id"], "cmd", r["title"]))
+            else:
+                print("  would %-28s %9s  (%d paths)" % (r["id"], fmt_bytes(r.get("would_bytes", 0)), r["paths"]))
+            continue
+        status = "ok   " if r.get("ok") else "FAIL "
+        detail = fmt_bytes(r.get("bytes", 0))
+        if r["action"] == "cmd":
+            detail = "cmd"
+        print("  %s  %-28s %9s  %s" % (status, r["id"], detail, r.get("title", "")))
+        if r.get("output"):
+            for ln in r["output"].splitlines()[-3:]:
+                print("        | " + ln)
+        for err in r.get("errors", [])[:5]:
+            print("        ! " + err)
+        if r.get("error"):
+            print("        ! " + r["error"])
+    print("")
+    if dry_run:
+        print("would free ~%s (measured)" % fmt_bytes(freed_measured))
+    else:
+        print("removed %s (measured) · disk free %s -> %s (delta %s)" % (
+            fmt_bytes(freed_measured), fmt_gib(before["free"]), fmt_gib(after["free"]),
+            fmt_bytes(out["df_delta"])))
+    return 0 if all(r.get("ok", True) for r in results) else 1
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="mac-clean", description="Clone-aware macOS disk cleanup scanner/cleaner.")
+    ap.add_argument("--version", action="version", version="mac-clean " + VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("status", help="disk / swap / uptime / Full Disk Access")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("scan", help="rank cleanup candidates")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--tier", help="comma-separated: safe,rebuildable,call,keep")
+    p.add_argument("--no-keep", action="store_true")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("discover", help="largest children of a directory (clone-aware)")
+    p.add_argument("path", nargs="?")
+    p.add_argument("--top", type=int, default=15)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_discover)
+
+    p = sub.add_parser("clean", help="delete approved items (dry-run unless --yes)")
+    p.add_argument("ids", nargs="*")
+    p.add_argument("--tier", choices=["safe", "rebuildable"])
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_clean)
+
+    args = ap.parse_args(argv)
+    if not getattr(args, "func", None):
+        ap.print_help()
+        return 0
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

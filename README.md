@@ -1,0 +1,128 @@
+# mac-clean
+
+Clone-aware disk cleanup for macOS — a CLI for humans and an agent skill for coding
+agents (Claude Code, Codex, opencode, ...).
+
+It scans what is taking space, ranks candidates into tiers, and deletes only what you
+approve. Sizes are **physical bytes** (`F_LOG2PHYS_EXT`), so APFS clones (pnpm store,
+`node_modules`, worktrees) are counted once instead of being double-counted like `du` does.
+
+```sh
+git clone https://github.com/mifwar/mac-clean.git ~/code/mac-clean
+~/code/mac-clean/install.sh          # symlinks ~/.local/bin/mac-clean + the agent skill
+mac-clean status                     # disk, swap, uptime, Full Disk Access probe
+mac-clean scan                       # ranked: safe / rebuildable / call / keep  (~1 min)
+mac-clean clean --tier safe --yes    # delete approved safe items (dry-run without --yes)
+```
+
+No dependencies beyond system `python3` (3.9+) and `clang` (Xcode CLT; `phys.c` is compiled
+into `~/.cache/mac-clean/phys` on first use, falls back to `du` if clang is missing).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `mac-clean status [--json]` | disk free/total, swap used, uptime, Full Disk Access check |
+| `mac-clean scan [--json] [--tier T] [--no-keep]` | ranked candidates in tiers, with notes and guards |
+| `mac-clean discover [PATH] [--top N] [--json]` | largest children of a directory (clone-aware) |
+| `mac-clean clean ID... [--tier safe\|rebuildable] [--yes] [--json]` | dry-run unless `--yes`; re-evaluates rules before deleting |
+
+`scan` and `discover` are read-only. `clean` re-computes the exact paths for the requested
+IDs right before deleting them, prints `removed X measured · disk free A -> B`, and appends
+a line to `~/.local/state/mac-clean/audit.log`.
+
+## Tiers
+
+- **safe** — pure cache/scratch, regenerates on its own: Electron caches (T3 Code, Slack),
+  Spotify/Chrome/Homebrew/pnpm/npm/uv/pip/yarn/bun/clojure-lsp caches, npm `_npx`,
+  Google updater `crx_cache`, Raycast updates, wallpaper aerials, WhatsApp Sparkle staging,
+  clang module cache, T3 logs >3 days, T3 scratch dirs >7 days, `lode/tmp`, old T3 tool
+  versions, `pnpm store prune` (unreferenced packages only).
+- **rebuildable** — costs a redownload or rebuild: stale `.next` builds, Gradle/Cargo/
+  Playwright caches, old Claude Code builds, old Codex daemon releases, unused Rust
+  toolchains, Xcode DerivedData, T3 worktree checkouts.
+- **call** — user data / apps / stacks, never auto-deleted via `--tier`: agent worktrees
+  (manual), Codex sessions >30 days, Claude Code transcripts >14 days (paired with their
+  tool-results/subagents folders and file-history), Downloads installers/archives >10 days,
+  Android NDK/AVDs, simulator devices (manual), Apple container data (manual), Trash.
+- **keep** — listed so nobody re-proposes them: Steam (Stardew Valley), Ardia cache, Codex
+  runtimes + `.tmp`, Hugging Face cache, nvim state, T3 provider bundles, Hermes gateway,
+  WhatsApp media (must go through `wa-stash`, never `rm`).
+
+Defaults are tuned for [@mifwar](https://github.com/mifwar)'s Macs; fork and edit the `r_keep`
+rule / rule list to taste.
+
+## Safety
+
+- `clean` refuses paths outside `$HOME` / `DARWIN_USER_CACHE_DIR`, top-level dirs, protected
+  parents, anything containing the current working directory, and symlink escapes.
+- Running-process guards: Spotify / Slack / Chrome caches and Codex cache are `BLOCKED` while
+  the app is running. `.next` directories whose project has a running `next dev/build/start`
+  process (matched by process cwd via `lsof`) are skipped.
+- `t3-scratch-old` never touches the current session's working directory.
+- `call` and `keep` items are never deleted via `--tier`; they need explicit IDs and the
+  user's approval. `manual` items are never auto-deleted.
+- Full Disk Access is respected: `status`/`scan` report which paths are unreadable (WhatsApp
+  media, Chrome/Firefox profiles, Mail/Messages, Trash) so the user can grant it.
+
+## How sizes are measured
+
+`phys.c` walks files and asks the kernel for each file's physical extents
+(`fcntl(F_LOG2PHYS_EXT)`), then merges overlapping extents:
+
+- `physical` (the `bytes` field in items) — unique physical bytes; clones, hardlinks and
+  sparse holes counted once. The top-level `physical` of a `phys` call dedupes across all
+  paths given.
+- `allocated` — sum of `st_blocks * 512`, i.e. what `du` reports (clones counted every time).
+- `logical` — sum of `st_size`.
+
+Example: a 32 MiB file plus `cp -c` clone = 64 MiB allocated, 32 MiB physical. Plain `cp`
+and Node's default `fs.copyFileSync` are real copies (64 MiB physical).
+
+## Agent skill
+
+`install.sh` links `skills/mac-clean/SKILL.md` into `~/.agents/skills/mac-clean`,
+`~/.claude/skills/mac-clean` and `~/.codex/skills/mac-clean` (when those directories exist),
+so agents discover the workflow automatically: run `mac-clean status` / `scan`, present the
+tiered report, wait for approval, then `clean --tier safe --yes` / `clean <ids> --yes`, and
+report before/after `df`.
+
+`scan --json` returns:
+
+```json
+{
+  "host": "eros", "os": "27.0.1", "time": "2026-12-22 13:46",
+  "disk": {"free": 10000000000, "total": 245107195904, "used": 235107195904, "percent": 96},
+  "swap": {"total": 5368709120, "used": 3300000000, "free": 2000000000},
+  "fda": {"granted": false, "denied": ["~/Library/Mail", "..."]},
+  "items": [
+    {"id": "stale-next", "tier": "rebuildable", "title": "Stale Next.js build output (.next)",
+     "bytes": 17207328462, "allocated": 0, "files": 0, "paths": ["..."], "action": "rm",
+     "note": "No dev/build server uses these; ... Active, skipped: ..."}
+  ],
+  "totals": {"safe": 8090531185, "rebuildable": 20000000000, "call": 8748000000, "keep": 8800000000}
+}
+```
+
+`clean ID --yes --json` returns `{dry_run, before, after, freed_measured, df_delta, results}`.
+
+## Extending
+
+Rules are `@rule`-decorated functions in `mac-clean`, e.g.:
+
+```python
+@rule
+def r_my_cache(want):
+    if not want("my-cache"):
+        return []
+    return [mk("my-cache", "safe", "My app cache", [e("~/Library/Caches/com.example.app")],
+               action="clear", note="Rebuilds on next launch.")]
+```
+
+`action`: `rm` (remove path), `clear` (remove children, keep dir), `cmd` (run `cmd`),
+`manual` (listed only), `keep`. `want(id)` lets `clean <id>` evaluate only that rule.
+Test with `mac-clean scan --tier <tier>` and `mac-clean clean <id>` (dry run).
+
+## License
+
+MIT

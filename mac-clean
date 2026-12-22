@@ -481,13 +481,38 @@ def r_stale_next(want):
                note=note, extra={"skipped_active": skipped})]
 
 
+def ver_tuple(s):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", s or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def claude_active_version():
+    """Version string of the build ~/.local/bin/claude points at, without deep-resolving
+    the version symlink into .../bundles/<ver>@<hash>/claude.app/Contents/MacOS/claude
+    (whose basename is just "claude"). Returns (version, realpath_of_link) or (None, None)."""
+    link = e("~/.local/bin/claude")
+    if not os.path.islink(link):
+        return None, None
+    target = os.readlink(link)
+    if not os.path.isabs(target):
+        target = os.path.normpath(os.path.join(os.path.dirname(link), target))
+    base = os.path.basename(target.rstrip("/"))
+    if ver_tuple(base):
+        return base, os.path.realpath(link)
+    m = re.search(r"/bundles/(\d+\.\d+\.\d+)[@/]", target + "/")
+    if m:
+        return m.group(1), os.path.realpath(link)
+    return None, None
+
+
 @rule
 def r_old_claude(want):
     if not want("old-claude-versions"):
         return []
-    link = e("~/.local/bin/claude")
-    active_real = os.path.realpath(link) if os.path.lexists(link) else None
-    active = os.path.basename(active_real) if active_real else None
+    active, active_real = claude_active_version()
+    active_t = ver_tuple(active)
+    if not active or not active_t:
+        return []  # cannot tell which build is active -> touch nothing
     vdir = e("~/.local/share/claude/versions")
     vreal = os.path.realpath(vdir)
     bundles = os.path.join(vdir, "bundles")
@@ -496,6 +521,16 @@ def r_old_claude(want):
     def add(p):
         if p not in paths:
             paths.append(p)
+
+    def is_active_path(p):
+        if not active_real:
+            return False
+        rp = os.path.realpath(p)
+        return active_real == rp or active_real.startswith(rp.rstrip("/") + os.sep)
+
+    def older(v):
+        vt = ver_tuple(v)
+        return bool(vt and vt < active_t)
 
     try:
         names = sorted(os.listdir(vdir))
@@ -510,32 +545,32 @@ def r_old_claude(want):
                 bnames = []
             for b in bnames:
                 bp = os.path.join(p, b)
-                if b.split("@")[0] == active:
-                    continue
-                if active_real and os.path.realpath(bp) == active_real:
+                if not older(b.split("@")[0]) or is_active_path(bp):
                     continue
                 if os.path.isdir(bp) and not os.path.islink(bp):
                     add(bp)
             continue
+        # only versions strictly older than the active build; active, newer and
+        # unparseable entries are never touched (an updater may be mid-switch)
+        if not older(n) or is_active_path(p):
+            continue
         if os.path.islink(p):
+            add(p)
             target = os.path.realpath(p)
-            if active_real and target == active_real:
-                continue
-            add(p)
-            if target.startswith(vreal + os.sep) and target != active_real:
+            if target.startswith(vreal + os.sep):
                 rel = target[len(vreal) + 1:].split(os.sep)
-                if len(rel) >= 2 and rel[0] == "bundles":
-                    add(os.path.join(bundles, rel[1]))
-        elif os.path.isdir(p):
-            if active_real and os.path.realpath(p) == active_real:
-                continue
+                if len(rel) >= 2 and rel[0] == "bundles" and older(rel[1].split("@")[0]):
+                    bdir = os.path.join(bundles, rel[1])
+                    if not is_active_path(bdir):
+                        add(bdir)
+        elif os.path.isdir(p) or os.path.isfile(p):
             add(p)
-        elif os.path.isfile(p):
-            if active_real and os.path.realpath(p) == active_real:
-                continue
-            add(p)
-    return [mk("old-claude-versions", "rebuildable", "Old Claude Code builds (active: %s)" % (active or "?"), paths,
-               action="rm", note="Older version symlinks and their bundle dirs; the active target is never included.")]
+    if not paths:
+        return []
+    return [mk("old-claude-versions", "rebuildable",
+               "Old Claude Code builds (active: %s; only strictly older versions)" % active, paths,
+               action="rm",
+               note="Only builds older than the active version; the active symlink/bundle, newer versions and unparseable entries are never included.")]
 
 
 @rule
@@ -1335,7 +1370,8 @@ def remove_path(path):
 def execute_item(it, dry_run):
     """Returns dict with keys: id, ok, bytes, paths, skipped?, error?, output?"."""
     item_id = it["id"]
-    res = {"id": item_id, "action": it["action"], "ok": True, "bytes": 0, "paths": len(it.get("paths", []))}
+    res = {"id": item_id, "action": it["action"], "ok": True, "bytes": 0,
+           "paths": list(it.get("paths", []))}
     if it.get("blocked"):
         res.update(ok=True, skipped=it["blocked"])
         return res
@@ -1450,7 +1486,7 @@ def cmd_clean(args):
             if r["action"] == "cmd":
                 print("  would %-28s %9s  (%s)" % (r["id"], "cmd", r["title"]))
             else:
-                print("  would %-28s %9s  (%d paths)" % (r["id"], fmt_bytes(r.get("would_bytes", 0)), r["paths"]))
+                print("  would %-28s %9s  (%d paths)" % (r["id"], fmt_bytes(r.get("would_bytes", 0)), len(r["paths"])))
             continue
         status = "ok   " if r.get("ok") else "FAIL "
         detail = fmt_bytes(r.get("bytes", 0))

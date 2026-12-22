@@ -123,6 +123,12 @@ def r_my_cache(want):
 `manual` (listed only), `keep`. `want(id)` lets `clean <id>` evaluate only that rule.
 Test with `mac-clean scan --tier <tier>` and `mac-clean clean <id>` (dry run).
 
+## Tests
+
+```sh
+python3 tests/test_old_claude.py   # regression tests for the old-claude-versions rule
+```
+
 ## License
 
 MIT

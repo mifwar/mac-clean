@@ -194,7 +194,7 @@ pub fn tcc_denied(home: str) -> Vec<str> needs { Sys } {
 pub fn darwin_cache_dir() -> Option<str> needs { std.sys.Process, Sys } {
     let cmd = std.sys.command("getconf")
     cmd.args.push("DARWIN_USER_CACHE_DIR")
-    let res = try {
+    let res: Option<str> = try {
         let r = std.sys.Process.run(cmd)?
         .Some(r.stdout.trim())
     } catch {
@@ -213,7 +213,7 @@ pub fn running_basenames() -> Set<str> needs { std.sys.Process } {
     let cmd = std.sys.command("ps")
     cmd.args.push("-Ao")
     cmd.args.push("comm=")
-    let res = try {
+    let res: Option<str> = try {
         let r = std.sys.Process.run(cmd)?
         .Some(r.stdout)
     } catch {

@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "mac-clean")
+BIN = os.path.join(ROOT, "bin", "mac-clean")
 
 
 def make_bundle(home, ver, tag):
@@ -46,7 +46,7 @@ def set_bin_link(home, target):
 
 def run_clean(home):
     env = dict(os.environ, HOME=home)
-    p = subprocess.run([sys.executable, BIN, "clean", "old-claude-versions", "--json"],
+    p = subprocess.run([BIN, "clean", "old-claude-versions", "--json"],
                        capture_output=True, text=True, env=env)
     assert p.returncode == 0, p.stderr
     d = json.loads(p.stdout)

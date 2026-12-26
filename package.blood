@@ -1,0 +1,28 @@
+Package {
+    name: "mac_clean"
+    version: "2.0.0"
+    entry: "mac_clean.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "mc_lstat_info",
+            "mc_file_extents",
+            "mc_disk_info",
+            "mc_swap_info",
+            "mc_uptime_secs",
+            "mc_now_secs",
+            "mc_format_time",
+            "mc_hostname",
+            "mc_os_version",
+            "mc_cwd",
+            "mc_realpath",
+            "mc_readlink",
+            "mc_tcc_probe",
+            "mc_remove_tree",
+        ]
+        macos: Link {
+            c_sources: ["src/sysinfo.c"]
+            c_flags: ["-O2"]
+        }
+    }
+}

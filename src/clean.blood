@@ -1,0 +1,190 @@
+namespace mac_clean
+
+pub struct CleanResult {
+    pub id: str
+    pub tier: str
+    pub title: str
+    pub action: str
+    pub ok: bool
+    pub dry_run: bool
+    pub bytes: i64
+    pub would_bytes: i64
+    pub skipped: str
+    pub paths: Vec<str>
+    pub errors: Vec<str>
+}
+
+priv fn is_deny_clear(rp: str, home: str) -> bool {
+    let protected: Vec<str> = [
+        "", "Library", "Library/Caches", "Library/Application Support",
+        "Library/Application Support/Google", "Library/Application Support/Spotify",
+        "Library/Application Support/com.apple.wallpaper", "Library/Application Support/com.raycast.macos",
+        "Library/Application Support/Slack", "Library/Application Support/Steam",
+        "Library/Developer", "Library/Developer/Xcode", "Library/Developer/CoreSimulator",
+        "Library/Logs", "Library/Containers", "Library/Group Containers",
+        "Library/pnpm", "Library/pnpm/store", "Library/Android", "Library/Android/sdk",
+        ".t3", ".t3/userdata", ".t3/userdata/logs", ".t3/caches", ".t3/scratch", ".t3/tools", ".t3/worktrees",
+        ".npm", ".cache", ".local", ".local/share", ".local/state", ".codex", ".claude",
+        ".rustup", ".rustup/toolchains", ".gradle", ".android", ".android/avd",
+        "code", "Downloads", "Documents", "Desktop",
+    ]
+    for i in 0..protected.len() {
+        let .Some(rel) = protected.get_view(i) else { continue }
+        if rel.is_empty() {
+            if rp == home { return true }
+        } else if rp == "$home/$rel" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rel_depth(rp: str, root: str) -> u64 {
+    if !rp.starts_with("$root/") { return 0 }
+    let rest: str = "${rp[root.len() + 1..rp.len()]}"
+    let parts = rest.split("/")
+    let d: u64 = 0
+    for i in 0..parts.len() {
+        let .Some(p) = parts.get_view(i) else { continue }
+        if !p.is_empty() { d += 1 }
+    }
+    d
+}
+
+/// Returns (ok, reason). Refuses anything outside $HOME / user cache, too shallow, protected, or cwd.
+pub fn check_target(path: str, home: str, cache_root: Option<str>, clear: bool) -> (bool, str) needs { Sys } {
+    if path.is_empty() { return (false, "empty path") }
+    let cwd = realpath_str(get_cwd_str())
+    let home_real = realpath_str(home)
+    let roots: Vec<str> = [home_real.clone()]
+    if cache_root is .Some(cr) {
+        roots.push(realpath_str(cr))
+    }
+
+    let st = lstat_path(path)
+    if st.exists && st.kind == 3 {
+        let parent = realpath_str(path_dirname(path))
+        for i in 0..roots.len() {
+            let .Some(r) = roots.get_view(i) else { continue }
+            if parent == r || parent.starts_with("$r/") { return (true, "") }
+        }
+        return (false, "symlink outside allowed roots")
+    }
+
+    let rp = realpath_str(path)
+    let matched_root = ""
+    for i in 0..roots.len() {
+        let .Some(r) = roots.get_view(i) else { continue }
+        if rp == r {
+            let rs = r.to_owned()
+            return (false, "refusing to touch root ${short_path(rs, home)}")
+        }
+        if rp.starts_with("$r/") { matched_root = r.to_owned() }
+    }
+    if matched_root.is_empty() { return (false, "outside allowed roots") }
+
+    let depth = rel_depth(rp, matched_root)
+    if clear {
+        if depth < 1 { return (false, "too shallow") }
+        if is_deny_clear(rp, home_real) { return (false, "protected directory") }
+    } else {
+        if depth < 2 { return (false, "too shallow ($depth)") }
+    }
+    if cwd == rp || cwd.starts_with("$rp/") { return (false, "contains current working directory") }
+    if "$home_real/".starts_with("$rp/") { return (false, "ancestor of home") }
+    (true, "")
+}
+
+priv fn remove_path_native(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => { return false }
+        }
+        Sys.remove_tree(cpath) == 0
+    }
+}
+
+pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: bool) -> CleanResult needs { std.sys.Fs, std.tasks.Tasks, Sys } {
+    let paths_copy: Vec<str> = []
+    for i in 0..it.paths.len() {
+        let .Some(p) = it.paths.get_cloned(i) else { continue }
+        paths_copy.push(move p)
+    }
+
+    if !it.blocked.is_empty() {
+        return CleanResult {
+            id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
+            ok: true, dry_run: dry_run, bytes: 0, would_bytes: 0,
+            skipped: it.blocked.clone(), paths: move paths_copy, errors: [],
+        }
+    }
+    if it.action == "manual" || it.action == "keep" {
+        return CleanResult {
+            id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
+            ok: true, dry_run: dry_run, bytes: 0, would_bytes: 0,
+            skipped: "manual action - not auto-deletable", paths: move paths_copy, errors: [],
+        }
+    }
+    if dry_run {
+        return CleanResult {
+            id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
+            ok: true, dry_run: true, bytes: 0, would_bytes: it.bytes,
+            skipped: "", paths: move paths_copy, errors: [],
+        }
+    }
+
+    let removed: i64 = 0
+    let errors: Vec<str> = []
+    let is_clear = it.action == "clear"
+    for i in 0..it.paths.len() {
+        let .Some(p) = it.paths.get_cloned(i) else { continue }
+        let st = lstat_path(p)
+        if !st.exists { continue }
+        let (ok, reason) = check_target(p, home, cache_root, is_clear)
+        if !ok {
+            errors.push("${short_path(p, home)}: refused ($reason)")
+            continue
+        }
+        let single: Vec<str> = [p.clone()]
+        let m = measure_paths(single.view_of())
+        if is_clear && st.kind == 2 {
+            let children = std.sys.Fs.list(p) catch {
+                std.sys.IoError { .. } => {
+                    errors.push("${short_path(p, home)}: list failed")
+                    continue
+                }
+            }
+            removed += m.physical
+            for j in 0..children.len() {
+                let .Some(ch) = children.get_view(j) else { continue }
+                let cp = "$p/${ch.name}"
+                if !remove_path_native(cp) {
+                    errors.push("${short_path(cp, home)}: remove failed")
+                }
+            }
+        } else {
+            removed += m.physical
+            if !remove_path_native(p) {
+                errors.push("${short_path(p, home)}: remove failed")
+            }
+        }
+    }
+
+    let all_ok = errors.len() == 0 || removed > 0
+    CleanResult {
+        id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
+        ok: all_ok, dry_run: false, bytes: removed, would_bytes: 0,
+        skipped: "", paths: move paths_copy, errors: move errors,
+    }
+}
+
+test "check_target blocks root, shallow, and protected dirs" {
+    provide { Sys } {
+        let (ok1, _) = check_target("/Users/test", "/Users/test", .None, false)
+        assert !ok1
+        let (ok2, _) = check_target("/etc/passwd", "/Users/test", .None, false)
+        assert !ok2
+        let (ok3, _) = check_target("/Users/test/Library/Caches", "/Users/test", .None, true)
+        assert !ok3
+    }
+}

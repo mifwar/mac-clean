@@ -1,0 +1,361 @@
+namespace mac_clean
+
+pub struct DiscoverRow {
+    pub path: str
+    pub bytes: i64
+}
+
+priv fn push_disk_json(mut out: std.bytes.Bytes, d: DiskInfo) {
+    out.push_str("{\"free\":")
+    out.push_u64(d.free)
+    out.push_str(",\"total\":")
+    out.push_u64(d.total)
+    out.push_str(",\"used\":")
+    out.push_u64(d.used)
+    out.push_str(",\"percent\":")
+    out.push_u64(d.percent)
+    out.push_byte('}')
+}
+
+priv fn push_swap_json(mut out: std.bytes.Bytes, s: SwapInfo) {
+    out.push_str("{\"total\":")
+    out.push_u64(s.total)
+    out.push_str(",\"used\":")
+    out.push_u64(s.used)
+    out.push_str(",\"free\":")
+    out.push_u64(s.free)
+    out.push_byte('}')
+}
+
+priv fn cmd_status(home: str, as_json: bool) -> u8 needs { std.sys.Stdio, Sys } fails { std.sys.IoError } {
+    let host = get_host_str()
+    let osv = get_os_str()
+    let now_s = get_time_str()
+    let d = get_disk_info()
+    let sw = get_swap_info()
+    let up = Sys.uptime_secs()
+    let denied = tcc_denied(home)
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(384)
+        out.push_str("{\"version\":\"2.0.0\",\"host\":")
+        push_json_str(mut out, host)
+        out.push_str(",\"os\":")
+        push_json_str(mut out, osv)
+        out.push_str(",\"time\":")
+        push_json_str(mut out, now_s)
+        out.push_str(",\"disk\":")
+        push_disk_json(mut out, d)
+        out.push_str(",\"swap\":")
+        push_swap_json(mut out, sw)
+        out.push_str(",\"uptime\":")
+        out.push_i64(up)
+        out.push_str(",\"fda\":{\"granted\":")
+        out.push_str(if denied.len() == 0 { "true" } else { "false" })
+        out.push_str(",\"denied\":[")
+        for i in 0..denied.len() {
+            if i > 0 { out.push_byte(',') }
+            let .Some(p) = denied.get_view(i) else { continue }
+            push_json_str(mut out, p)
+        }
+        out.push_str("]}}\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
+
+    std.sys.Stdio.write_out("$host ($osv) · $now_s\n")?
+    std.sys.Stdio.write_out("disk  ${fmt_gib(d.free)} free / ${fmt_gib(d.total)} (${d.percent}% used) · swap ${fmt_gib(sw.used)} used · uptime ${fmt_uptime(up)}\n")?
+    if denied.len() == 0 {
+        std.sys.Stdio.write_out("FDA   yes\n")?
+    } else {
+        std.sys.Stdio.write_out("FDA   no - unreadable: ${std.text.join(denied, ", ")}\n")?
+    }
+    0
+}
+
+priv fn cmd_discover(base: str, home: str, top_n: u64, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
+    let resolved = realpath_str(base)
+    let entries = std.sys.Fs.list(resolved) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mac-clean: cannot list $resolved")
+            return 2
+        }
+    }
+    let children: Vec<str> = []
+    for i in 0..entries.len() {
+        let .Some(e) = entries.get_view(i) else { continue }
+        children.push("$resolved/${e.name}")
+    }
+    let m = measure_paths(children.view_of())
+    let rows: Vec<DiscoverRow> = []
+    for i in 0..children.len() {
+        if m.per_physical[i] > 0 {
+            let .Some(p) = children.get_cloned(i) else { continue }
+            rows.push(DiscoverRow { path: move p, bytes: m.per_physical[i] })
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.bytes > b.bytes { return .Less }
+        if a.bytes < b.bytes { return .Greater }
+        .Equal
+    }
+    let limit = if top_n > 0 && top_n < rows.len() { top_n } else { rows.len() }
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"path\":")
+        push_json_str(mut out, resolved)
+        out.push_str(",\"total\":")
+        out.push_i64(m.physical)
+        out.push_str(",\"children\":[")
+        for i in 0..limit {
+            if i > 0 { out.push_byte(',') }
+            let .Some(r) = rows.get_view(i) else { continue }
+            out.push_str("{\"path\":")
+            push_json_str(mut out, r.path)
+            out.push_str(",\"bytes\":")
+            out.push_i64(r.bytes)
+            out.push_byte('}')
+        }
+        out.push_str("]}\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
+
+    std.sys.Stdio.write_out("${short_path(resolved, home)}  total ${fmt_bytes(m.physical)} (physical, clones counted once)\n")?
+    for i in 0..limit {
+        let .Some(r) = rows.get_view(i) else { continue }
+        std.sys.Stdio.write_out("  ${fmt_bytes(r.bytes)}\t${short_path(r.path, home)}\n")?
+    }
+    0
+}
+
+priv fn cmd_scan(home: str, tier_filter: str, no_keep: bool, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
+    let all = evaluate_rules(home, [])
+    let items: Vec<ScanItem> = []
+    for i in 0..all.len() {
+        let .Some(it) = all.get_view(i) else { continue }
+        if no_keep && it.tier == "keep" { continue }
+        if !tier_filter.is_empty() && !tier_filter.contains(it.tier) { continue }
+        let ps: Vec<str> = []
+        for j in 0..it.paths.len() {
+            let .Some(p) = it.paths.get_cloned(j) else { continue }
+            ps.push(move p)
+        }
+        items.push(ScanItem {
+            id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(),
+            bytes: it.bytes, allocated: it.allocated, files: it.files,
+            paths: move ps, action: it.action.clone(), note: it.note.clone(),
+            blocked: it.blocked.clone(), cmd: [],
+        })
+    }
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_str("{\"version\":\"2.0.0\",\"host\":")
+        push_json_str(mut out, get_host_str())
+        out.push_str(",\"os\":")
+        push_json_str(mut out, get_os_str())
+        out.push_str(",\"disk\":")
+        push_disk_json(mut out, get_disk_info())
+        out.push_str(",\"swap\":")
+        push_swap_json(mut out, get_swap_info())
+        out.push_str(",\"items\":[")
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(',') }
+            let .Some(it) = items.get_view(i) else { continue }
+            out.push_str("{\"id\":")
+            push_json_str(mut out, it.id)
+            out.push_str(",\"tier\":")
+            push_json_str(mut out, it.tier)
+            out.push_str(",\"title\":")
+            push_json_str(mut out, it.title)
+            out.push_str(",\"bytes\":")
+            out.push_i64(it.bytes)
+            out.push_str(",\"allocated\":")
+            out.push_u64(it.allocated)
+            out.push_str(",\"files\":")
+            out.push_u64(it.files)
+            out.push_str(",\"action\":")
+            push_json_str(mut out, it.action)
+            out.push_str(",\"paths\":[")
+            for j in 0..it.paths.len() {
+                if j > 0 { out.push_byte(',') }
+                let .Some(p) = it.paths.get_view(j) else { continue }
+                push_json_str(mut out, p)
+            }
+            out.push_str("]}")
+        }
+        out.push_str("]}\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
+
+    let d = get_disk_info()
+    let sw = get_swap_info()
+    std.sys.Stdio.write_out("${get_host_str()} (${get_os_str()}) · ${get_time_str()}\n")?
+    std.sys.Stdio.write_out("disk ${fmt_gib(d.free)} free / ${fmt_gib(d.total)} (${d.percent}% used) · swap ${fmt_gib(sw.used)} used\n")?
+    for i in 0..items.len() {
+        let .Some(it) = items.get_view(i) else { continue }
+        let flag = if !it.blocked.is_empty() { " [BLOCKED: ${it.blocked}]" } else { "" }
+        std.sys.Stdio.write_out("  [${it.tier}] ${it.id}\t${fmt_bytes(it.bytes)}\t${it.title}$flag\n")?
+    }
+    0
+}
+
+priv fn cmd_clean(
+    home: str,
+    ids: [str],
+    tier: str,
+    yes: bool,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
+    if tier == "call" || tier == "keep" {
+        std.sys.Stdio.eprintln("mac-clean: tier '$tier' requires explicit item ids")
+        return 2
+    }
+    if ids.len() == 0 && tier.is_empty() {
+        std.sys.Stdio.eprintln("mac-clean: clean needs item ids or --tier safe|rebuildable")
+        return 2
+    }
+
+    let evaluated = evaluate_rules(home, ids)
+    let selected: Vec<ScanItem> = []
+    for i in 0..evaluated.len() {
+        let .Some(it) = evaluated.get_view(i) else { continue }
+        let keep_it = if ids.len() > 0 { true } else { it.tier == tier }
+        if !keep_it { continue }
+        let ps: Vec<str> = []
+        for j in 0..it.paths.len() {
+            let .Some(p) = it.paths.get_cloned(j) else { continue }
+            ps.push(move p)
+        }
+        selected.push(ScanItem {
+            id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(),
+            bytes: it.bytes, allocated: it.allocated, files: it.files,
+            paths: move ps, action: it.action.clone(), note: it.note.clone(),
+            blocked: it.blocked.clone(), cmd: [],
+        })
+    }
+
+    let dry_run = !yes
+    let before = get_disk_info()
+    let cache_root = darwin_cache_dir()
+    let results: Vec<CleanResult> = []
+    let freed: i64 = 0
+    for i in 0..selected.len() {
+        let .Some(it) = selected.get_view(i) else { continue }
+        let r = execute_item(it, home, cache_root, dry_run)
+        freed += if dry_run { r.would_bytes } else { r.bytes }
+        results.push(move r)
+    }
+    let after = if dry_run { before } else { get_disk_info() }
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_str("{\"version\":\"2.0.0\",\"dry_run\":")
+        out.push_str(if dry_run { "true" } else { "false" })
+        out.push_str(",\"before\":")
+        push_disk_json(mut out, before)
+        out.push_str(",\"after\":")
+        push_disk_json(mut out, after)
+        out.push_str(",\"freed_measured\":")
+        out.push_i64(freed)
+        out.push_str(",\"results\":[")
+        for i in 0..results.len() {
+            if i > 0 { out.push_byte(',') }
+            let .Some(r) = results.get_view(i) else { continue }
+            out.push_str("{\"id\":")
+            push_json_str(mut out, r.id)
+            out.push_str(",\"ok\":")
+            out.push_str(if r.ok { "true" } else { "false" })
+            out.push_str(",\"bytes\":")
+            out.push_i64(if dry_run { r.would_bytes } else { r.bytes })
+            out.push_str(",\"paths\":[")
+            for j in 0..r.paths.len() {
+                if j > 0 { out.push_byte(',') }
+                let .Some(p) = r.paths.get_view(j) else { continue }
+                push_json_str(mut out, p)
+            }
+            out.push_str("]}")
+        }
+        out.push_str("]}\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
+
+    if dry_run {
+        std.sys.Stdio.write_out("DRY RUN - nothing deleted. Re-run with --yes to execute.\n")?
+    }
+    for i in 0..results.len() {
+        let .Some(r) = results.get_view(i) else { continue }
+        if !r.skipped.is_empty() {
+            std.sys.Stdio.write_out("  skip  ${r.id}  ${r.skipped}\n")?
+        } else if dry_run {
+            std.sys.Stdio.write_out("  would ${r.id}  ${fmt_bytes(r.would_bytes)}  (${r.paths.len()} paths)\n")?
+        } else {
+            let st = if r.ok { "ok  " } else { "FAIL" }
+            std.sys.Stdio.write_out("  $st  ${r.id}  ${fmt_bytes(r.bytes)}  ${r.title}\n")?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    provide { Sys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let home = std.sys.Env.var("HOME") ?? "/Users"
+        if args.len() == 0 {
+            std.sys.Stdio.write_out("usage: mac-clean <status|scan|discover|clean> [--json] [--tier T] [--no-keep] [--top N] [--yes]\n")?
+            return 0
+        }
+        let .Some(sub) = args.get_view(0) else { return 0 }
+        if sub == "--version" || sub == "-V" {
+            std.sys.Stdio.write_out("mac-clean 2.0.0\n")?
+            return 0
+        }
+        if sub == "--help" || sub == "-h" {
+            std.sys.Stdio.write_out("usage: mac-clean <status|scan|discover|clean> [--json] [--tier T] [--no-keep] [--top N] [--yes]\n")?
+            return 0
+        }
+
+        let as_json = false
+        let no_keep = false
+        let yes = false
+        let top_n: u64 = 15
+        let tier = ""
+        let positionals: Vec<str> = []
+
+        let i: u64 = 1
+        while i < args.len() {
+            let .Some(a) = args.get_view(i) else { break }
+            if a == "--json" { as_json = true; i += 1 }
+            else if a == "--no-keep" { no_keep = true; i += 1 }
+            else if a == "--yes" { yes = true; i += 1 }
+            else if a == "--top" && i + 1 < args.len() {
+                let .Some(v) = args.get_view(i + 1) else { break }
+                top_n = std.num.parse_u64(v) ?? 15
+                i += 2
+            } else if a == "--tier" && i + 1 < args.len() {
+                tier = args.get_cloned(i + 1) ?? ""
+                i += 2
+            } else if !a.starts_with("-") {
+                let .Some(v) = args.get_cloned(i) else { break }
+                positionals.push(move v)
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+
+        if sub == "status" { return cmd_status(home, as_json)? }
+        if sub == "discover" {
+            let target = positionals.get_cloned(0) ?? home.clone()
+            return cmd_discover(target, home, top_n, as_json)?
+        }
+        if sub == "scan" { return cmd_scan(home, tier, no_keep, as_json)? }
+        if sub == "clean" { return cmd_clean(home, positionals.view_of(), tier, yes, as_json)? }
+        std.sys.Stdio.eprintln("mac-clean: unknown subcommand: $sub")
+        2
+    }
+}

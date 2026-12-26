@@ -15,8 +15,7 @@ mac-clean scan                       # ranked: safe / rebuildable / call / keep 
 mac-clean clean --tier safe --yes    # delete approved safe items (dry-run without --yes)
 ```
 
-No dependencies beyond system `python3` (3.9+) and `clang` (Xcode CLT; `phys.c` is compiled
-into `~/.cache/mac-clean/phys` on first use, falls back to `du` if clang is missing).
+Requires [Blood](https://blood-lang.org) (`v0.0.23+`) and `clang` (Xcode CLT) to build from source (`install.sh` compiles a ~750 KB native arm64 binary into `bin/mac-clean` and symlinks `~/.local/bin/mac-clean`).
 
 ## Commands
 

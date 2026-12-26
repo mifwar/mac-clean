@@ -1,0 +1,350 @@
+namespace mac_clean
+
+shareable extern service Sys {
+    fn lstat_info(
+        path: std.ffi.CStr,
+        mut out_size: i64,
+        mut out_alloc: i64,
+        mut out_dev: u64,
+        mut out_kind: i32,
+        mut out_mtime: i64,
+    ) -> i32 = "mc_lstat_info"
+
+    fn file_extents(
+        path: std.ffi.CStr,
+        file_size: i64,
+        mut io_off: i64,
+        @ptr mut out_offs: [i64],
+        @ptr mut out_lens: [i64],
+        cap: i32,
+    ) -> i32 = "mc_file_extents"
+
+    fn disk_info(path: std.ffi.CStr, mut out_total: u64, mut out_free: u64) -> i32 = "mc_disk_info"
+    fn swap_info(mut out_total: u64, mut out_used: u64, mut out_free: u64) -> i32 = "mc_swap_info"
+    fn uptime_secs() -> i64 = "mc_uptime_secs"
+    fn now_secs() -> i64 = "mc_now_secs"
+    fn format_time(@ptr mut buf: [u8], cap: i32) -> i32 = "mc_format_time"
+    fn hostname(@ptr mut buf: [u8], cap: i32) -> i32 = "mc_hostname"
+    fn os_version(@ptr mut buf: [u8], cap: i32) -> i32 = "mc_os_version"
+    fn cwd(@ptr mut buf: [u8], cap: i32) -> i32 = "mc_cwd"
+    fn realpath(path: std.ffi.CStr, @ptr mut buf: [u8], cap: i32) -> i32 = "mc_realpath"
+    fn readlink(path: std.ffi.CStr, @ptr mut buf: [u8], cap: i32) -> i32 = "mc_readlink"
+    fn tcc_probe(path: std.ffi.CStr) -> i32 = "mc_tcc_probe"
+    fn remove_tree(path: std.ffi.CStr) -> i32 = "mc_remove_tree"
+}
+
+@derive(Copy)
+pub struct DiskInfo {
+    pub free: u64
+    pub total: u64
+    pub used: u64
+    pub percent: u64
+}
+
+@derive(Copy)
+pub struct SwapInfo {
+    pub total: u64
+    pub used: u64
+    pub free: u64
+}
+
+@derive(Copy)
+pub struct LstatResult {
+    pub exists: bool
+    pub size: i64
+    pub alloc: i64
+    pub dev: u64
+    pub kind: i32
+    pub mtime: i64
+}
+
+@derive(Copy, std.Eq)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+pub fn lstat_path(path: str) -> LstatResult needs { Sys } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => {
+                return LstatResult { exists: false, size: 0, alloc: 0, dev: 0, kind: 0, mtime: 0 }
+            }
+        }
+        let sz: i64 = 0
+        let al: i64 = 0
+        let dv: u64 = 0
+        let kd: i32 = 0
+        let mt: i64 = 0
+        if Sys.lstat_info(cpath, mut sz, mut al, mut dv, mut kd, mut mt) != 0 {
+            return LstatResult { exists: false, size: 0, alloc: 0, dev: 0, kind: 0, mtime: 0 }
+        }
+        LstatResult { exists: true, size: sz, alloc: al, dev: dv, kind: kd, mtime: mt }
+    }
+}
+
+priv fn bytes_to_str(buf: [u8], n: i32) -> str {
+    if n <= 0 { return "" }
+    let slice: Vec<u8> = []
+    for i in 0..n.to_u64() { slice.push(buf[i]) }
+    std.text.from_utf8(slice) ?? ""
+}
+
+pub fn realpath_str(path: str) -> str needs { Sys } {
+    let buf: Vec<u8> = []
+    for _ in 0..4096 { buf.push(0) }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => { return path.clone() }
+        }
+        let n = Sys.realpath(cpath, mut buf.slice_mut(0, 4096), 4096)
+        if n <= 0 { return path.clone() }
+        bytes_to_str(buf.view_of(), n)
+    }
+}
+
+pub fn readlink_str(path: str) -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = []
+    for _ in 0..4096 { buf.push(0) }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => { return .None }
+        }
+        let n = Sys.readlink(cpath, mut buf.slice_mut(0, 4096), 4096)
+        if n <= 0 { return .None }
+        .Some(bytes_to_str(buf.view_of(), n))
+    }
+}
+
+pub fn get_cwd_str() -> str needs { Sys } {
+    let buf: Vec<u8> = []
+    for _ in 0..4096 { buf.push(0) }
+    let n = Sys.cwd(mut buf.slice_mut(0, 4096), 4096)
+    bytes_to_str(buf.view_of(), n)
+}
+
+pub fn get_host_str() -> str needs { Sys } {
+    let buf: Vec<u8> = []
+    for _ in 0..256 { buf.push(0) }
+    let n = Sys.hostname(mut buf.slice_mut(0, 256), 256)
+    let s = bytes_to_str(buf.view_of(), n)
+    if s.is_empty() { "mac" } else { s }
+}
+
+pub fn get_os_str() -> str needs { Sys } {
+    let buf: Vec<u8> = []
+    for _ in 0..64 { buf.push(0) }
+    let n = Sys.os_version(mut buf.slice_mut(0, 64), 64)
+    bytes_to_str(buf.view_of(), n)
+}
+
+pub fn get_time_str() -> str needs { Sys } {
+    let buf: Vec<u8> = []
+    for _ in 0..64 { buf.push(0) }
+    let n = Sys.format_time(mut buf.slice_mut(0, 64), 64)
+    bytes_to_str(buf.view_of(), n)
+}
+
+pub fn get_disk_info() -> DiskInfo needs { Sys } {
+    let total: u64 = 0
+    let free: u64 = 0
+    let _ = Sys.disk_info(c"/System/Volumes/Data", mut total, mut free)
+    let used = if total > free { total - free } else { 0 }
+    let pct = if total > 0 { ((used * 100) + (total / 2)) / total } else { 0 }
+    DiskInfo { free: free, total: total, used: used, percent: pct }
+}
+
+pub fn get_swap_info() -> SwapInfo needs { Sys } {
+    let total: u64 = 0
+    let used: u64 = 0
+    let free: u64 = 0
+    let _ = Sys.swap_info(mut total, mut used, mut free)
+    SwapInfo { total: total, used: used, free: free }
+}
+
+pub fn tcc_denied(home: str) -> Vec<str> needs { Sys } {
+    let probes: Vec<str> = [
+        "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared",
+        "~/Library/Mail",
+        "~/Library/Messages",
+        "~/Library/Safari",
+        "~/Library/Application Support/Google/Chrome",
+        "~/Library/Application Support/Firefox",
+        "~/Library/Application Support/discord",
+        "~/.Trash",
+    ]
+    let denied: Vec<str> = []
+    for i in 0..probes.len() {
+        let .Some(p) = probes.get_view(i) else { continue }
+        let rest: str = "${p[1..p.len()]}"
+        let full = "$home$rest"
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(full) catch {
+                std.Malformed { .. } => { continue }
+            }
+            if Sys.tcc_probe(cpath) == -1 {
+                denied.push(p.to_owned())
+            }
+        }
+    }
+    denied
+}
+
+pub fn darwin_cache_dir() -> Option<str> needs { std.sys.Process, Sys } {
+    let cmd = std.sys.command("getconf")
+    cmd.args.push("DARWIN_USER_CACHE_DIR")
+    let res: Option<str> = try {
+        let r = std.sys.Process.run(cmd)?
+        .Some(r.stdout.trim())
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+    let .Some(out) = res else { return .None }
+    if out.is_empty() { return .None }
+    let st = lstat_path(out)
+    if st.exists && st.kind == 2 { return .Some(out) }
+    .None
+}
+
+pub fn running_basenames() -> Set<str> needs { std.sys.Process } {
+    let names: Set<str> = Set.new()
+    let cmd = std.sys.command("ps")
+    cmd.args.push("-Ao")
+    cmd.args.push("comm=")
+    let res: Option<str> = try {
+        let r = std.sys.Process.run(cmd)?
+        .Some(r.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+    let .Some(stdout) = res else { return names }
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        let .Some(ln) = lines.get_view(i) else { continue }
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        let base = path_basename(t)
+        let _ = names.insert(move base)
+    }
+    names
+}
+
+pub fn path_basename(path: str) -> str {
+    let trimmed = if path.len() > 1 && path.ends_with("/") {
+        let nl = path.len() - 1
+        let s: str = "${path[0..nl]}"
+        s
+    } else {
+        path.clone()
+    }
+    let last_slash: i64 = -1
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '/' { last_slash = i.to_i64() }
+    }
+    if last_slash < 0 { return trimmed }
+    let start = (last_slash + 1).to_u64()
+    "${trimmed[start..trimmed.len()]}"
+}
+
+pub fn path_dirname(path: str) -> str {
+    let last_slash: i64 = -1
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = i.to_i64() }
+    }
+    if last_slash <= 0 { return "/" }
+    "${path[0..last_slash.to_u64()]}"
+}
+
+pub fn fmt_bytes(n: i64) -> str {
+    let v = if n < 0 { 0u64 } else { n.to_u64() }
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if v < kib { return "${v}B" }
+    if v < mib {
+        let t = (v * 10) / kib
+        return "${t / 10}.${t % 10}K"
+    }
+    if v < gib {
+        let t = (v * 10) / mib
+        return "${t / 10}.${t % 10}M"
+    }
+    let t = (v * 10) / gib
+    "${t / 10}.${t % 10}G"
+}
+
+pub fn fmt_gib(v: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let t = (v * 10) / gib
+    "${t / 10}.${t % 10} GiB"
+}
+
+pub fn fmt_uptime(sec: i64) -> str {
+    let s = if sec < 0 { 0u64 } else { sec.to_u64() }
+    let d = s / 86400
+    let h = (s % 86400) / 3600
+    let m = (s % 3600) / 60
+    if d > 0 { return "${d}d ${h}h" }
+    if h > 0 { return "${h}h ${m}m" }
+    "${m}m"
+}
+
+pub fn short_path(path: str, home: str) -> str {
+    let prefix = "$home/"
+    if path.starts_with(prefix) {
+        let rest: str = "${path[home.len()..path.len()]}"
+        return "~$rest"
+    }
+    path.clone()
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn parse_semver(s: str) -> Option<SemVer> {
+    let parts = s.split(".")
+    if parts.len() < 3 { return .None }
+    let .Some(p0) = parts.get_view(0) else { return .None }
+    let .Some(p1) = parts.get_view(1) else { return .None }
+    let .Some(p2_raw) = parts.get_view(2) else { return .None }
+    // Allow trailing non-digits in patch (e.g. "354@hash" or "354-rc1")
+    let end: u64 = 0
+    while end < p2_raw.len() {
+        let b = p2_raw.byte(end)
+        if b < '0' || b > '9' { break }
+        end += 1
+    }
+    if end == 0 { return .None }
+    let p2: str = "${p2_raw[0..end]}"
+    let maj = std.num.parse_u64(p0) catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    let min = std.num.parse_u64(p1) catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    let pat = std.num.parse_u64(p2) catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(SemVer { major: maj, minor: min, patch: pat })
+}
+
+pub fn semver_lt(a: SemVer, b: SemVer) -> bool {
+    if a.major != b.major { return a.major < b.major }
+    if a.minor != b.minor { return a.minor < b.minor }
+    a.patch < b.patch
+}
+
+test "parse_semver and semver_lt" {
+    let .Some(a) = parse_semver("2.1.354") else { assert false; return }
+    let .Some(b) = parse_semver("2.1.355@bbb") else { assert false; return }
+    assert semver_lt(a, b)
+    assert !semver_lt(b, a)
+    assert parse_semver("claude").is_none()
+}

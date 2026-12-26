@@ -1,6 +1,6 @@
-.DS_Store
+bin/
+.blood/
 __pycache__/
 *.pyc
 *.tmp
-!skills/
-!skills/**
+.DS_Store

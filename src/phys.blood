@@ -1,0 +1,249 @@
+namespace mac_clean
+
+@derive(Copy)
+pub struct Extent {
+    pub dev: u64
+    pub off: i64
+    pub len: i64
+    pub item: u32
+}
+
+@derive(Copy)
+pub struct ItemStats {
+    pub files: u64
+    pub logical: u64
+    pub allocated: u64
+    pub errors: u64
+}
+
+pub struct WalkResult {
+    pub stats: ItemStats
+    pub extents: Vec<Extent>
+}
+
+pub struct MeasureSummary {
+    pub physical: i64
+    pub allocated: u64
+    pub files: u64
+    pub per_physical: Vec<i64>
+}
+
+pub fn cmp_extent(a: Extent, b: Extent) -> Ordering {
+    if a.dev < b.dev { return .Less }
+    if a.dev > b.dev { return .Greater }
+    if a.off < b.off { return .Less }
+    if a.off > b.off { return .Greater }
+    if a.len < b.len { return .Less }
+    if a.len > b.len { return .Greater }
+    .Equal
+}
+
+pub fn unique_bytes(extents: [Extent]) -> i64 {
+    let n = extents.len()
+    if n == 0 { return 0 }
+    let total: i64 = 0
+    let dev = extents[0].dev
+    let start = extents[0].off
+    let end = extents[0].off + extents[0].len
+    for i in 1..n {
+        let e = extents[i]
+        if e.dev == dev && e.off <= end {
+            let e_end = e.off + e.len
+            if e_end > end { end = e_end }
+        } else {
+            total += end - start
+            dev = e.dev
+            start = e.off
+            end = e.off + e.len
+        }
+    }
+    total += end - start
+    total
+}
+
+pub fn per_item_bytes(extents: [Extent], n_items: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let has: Vec<bool> = []
+    let cdev: Vec<u64> = []
+    let cstart: Vec<i64> = []
+    let cend: Vec<i64> = []
+    for _ in 0..n_items {
+        out.push(0)
+        has.push(false)
+        cdev.push(0)
+        cstart.push(0)
+        cend.push(0)
+    }
+    for i in 0..extents.len() {
+        let e = extents[i]
+        let k = e.item.to_u64()
+        if k >= n_items { continue }
+        let d = e.dev
+        let s = e.off
+        let en = e.off + e.len
+        if has[k] && d == cdev[k] && s <= cend[k] {
+            if en > cend[k] { cend[k] = en }
+        } else {
+            if has[k] { out[k] += cend[k] - cstart[k] }
+            has[k] = true
+            cdev[k] = d
+            cstart[k] = s
+            cend[k] = en
+        }
+    }
+    for i in 0..n_items {
+        if has[i] { out[i] += cend[i] - cstart[i] }
+    }
+    out
+}
+
+priv fn measure_file_into(
+    path: str,
+    item_idx: u32,
+    mut stats: ItemStats,
+    mut extents: Vec<Extent>,
+    mut offs_buf: Vec<i64>,
+    mut lens_buf: Vec<i64>,
+) needs { Sys } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => {
+                stats.errors += 1
+                return
+            }
+        }
+        let fsize: i64 = 0
+        let falloc: i64 = 0
+        let fdev: u64 = 0
+        let fkind: i32 = 0
+        let fmtime: i64 = 0
+        if Sys.lstat_info(cpath, mut fsize, mut falloc, mut fdev, mut fkind, mut fmtime) != 0 {
+            stats.errors += 1
+            return
+        }
+        if fkind != 1 { return }
+        stats.files += 1
+        if fsize > 0 { stats.logical += fsize.to_u64() }
+        if falloc > 0 { stats.allocated += falloc.to_u64() }
+        if fsize <= 0 || falloc <= 0 { return }
+
+        let cap = offs_buf.len().to_i32()
+        let olen = offs_buf.len()
+        let llen = lens_buf.len()
+        let cur_off: i64 = 0
+        while cur_off < fsize {
+            let cnt = Sys.file_extents(cpath, fsize, mut cur_off, mut offs_buf.slice_mut(0, olen), mut lens_buf.slice_mut(0, llen), cap)
+            if cnt < 0 {
+                stats.errors += 1
+                return
+            }
+            for i in 0..cnt.to_u64() {
+                extents.push(Extent { dev: fdev, off: offs_buf[i], len: lens_buf[i], item: item_idx })
+            }
+            if cnt < cap { break }
+        }
+    }
+}
+
+priv fn walk_dir_into(
+    dir: str,
+    item_idx: u32,
+    mut stats: ItemStats,
+    mut extents: Vec<Extent>,
+    mut offs_buf: Vec<i64>,
+    mut lens_buf: Vec<i64>,
+) needs { std.sys.Fs, Sys } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => {
+            stats.errors += 1
+            return
+        }
+    }
+    for i in 0..entries.len() {
+        let .Some(e) = entries.get_view(i) else { continue }
+        let child = "$dir/${e.name}"
+        match e.kind {
+            .File => measure_file_into(child, item_idx, mut stats, mut extents, mut offs_buf, mut lens_buf)
+            .Dir => walk_dir_into(child, item_idx, mut stats, mut extents, mut offs_buf, mut lens_buf)
+            _ => ()
+        }
+    }
+}
+
+pub fn walk_root(path: str, item_idx: u32) -> WalkResult needs { std.sys.Fs, Sys } {
+    let stats = ItemStats { files: 0, logical: 0, allocated: 0, errors: 0 }
+    let extents: Vec<Extent> = []
+    let offs_buf: Vec<i64> = []
+    let lens_buf: Vec<i64> = []
+    for _ in 0..256 {
+        offs_buf.push(0)
+        lens_buf.push(0)
+    }
+
+    let kind: i32 = 0
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => {
+                stats.errors += 1
+                return WalkResult { stats: stats, extents: move extents }
+            }
+        }
+        let fsize: i64 = 0
+        let falloc: i64 = 0
+        let fdev: u64 = 0
+        let fmtime: i64 = 0
+        if Sys.lstat_info(cpath, mut fsize, mut falloc, mut fdev, mut kind, mut fmtime) != 0 {
+            stats.errors += 1
+            return WalkResult { stats: stats, extents: move extents }
+        }
+    }
+
+    if kind == 1 {
+        measure_file_into(path, item_idx, mut stats, mut extents, mut offs_buf, mut lens_buf)
+    } else if kind == 2 {
+        walk_dir_into(path, item_idx, mut stats, mut extents, mut offs_buf, mut lens_buf)
+    }
+    WalkResult { stats: stats, extents: move extents }
+}
+
+pub fn measure_paths(paths: [str]) -> MeasureSummary needs { std.sys.Fs, std.tasks.Tasks, Sys } {
+    let n = paths.len()
+    if n == 0 {
+        return MeasureSummary { physical: 0, allocated: 0, files: 0, per_physical: [] }
+    }
+    let all_extents: Vec<Extent> = []
+    let total_alloc: u64 = 0
+    let total_files: u64 = 0
+
+    let idxs: Vec<u64> = []
+    for i in 0..n { idxs.push(i) }
+    let results = std.tasks.par_map(idxs.view_of(), { i =>
+        walk_root(paths[i], i.to_u32())
+    })
+    for i in 0..results.len() {
+        let .Some(r) = results.get_view(i) else { continue }
+        total_alloc += r.stats.allocated
+        total_files += r.stats.files
+        for j in 0..r.extents.len() {
+            all_extents.push(r.extents[j])
+        }
+    }
+    all_extents.sort_by(cmp_extent)
+    let phys = unique_bytes(all_extents.view_of())
+    let per = per_item_bytes(all_extents.view_of(), n)
+    MeasureSummary { physical: phys, allocated: total_alloc, files: total_files, per_physical: move per }
+}
+
+test "unique_bytes and per_item_bytes dedupe overlapping extents" {
+    let exts: Vec<Extent> = [
+        Extent { dev: 1, off: 0, len: 100, item: 0 },
+        Extent { dev: 1, off: 50, len: 100, item: 1 },
+        Extent { dev: 1, off: 200, len: 50, item: 0 },
+        Extent { dev: 2, off: 0, len: 80, item: 1 },
+    ]
+    exts.sort_by(cmp_extent)
+    assert unique_bytes(exts.view_of()) == 280
+    let per = per_item_bytes(exts.view_of(), 2)
+    assert per[0] == 150
+    assert per[1] == 180
+}

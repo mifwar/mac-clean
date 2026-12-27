@@ -1,0 +1,90 @@
+namespace mac_clean
+
+/// The user's keep list: ~/.config/mac-clean/keep, one path per line.
+/// `error` is set when it can't be trusted; callers must then stop, not carry on without it.
+pub struct KeepList {
+    pub entries: Vec<str>
+    pub error: str
+}
+
+priv fn component_matches(pattern: str, name: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(pattern) catch {
+            std.Malformed { .. } => { return true }
+        }
+        let cn = std.ffi.CStr.from_str(name) catch {
+            std.Malformed { .. } => { return true }
+        }
+        Sys.glob_match(cp, cn) == 1
+    }
+}
+
+/// True when `path` is the entry, is inside it, or contains it.
+priv fn overlaps(entry: str, path: str) -> bool needs { Sys } {
+    let want = entry.split("/")
+    let have = path.split("/")
+    let n = if want.len() < have.len() { want.len() } else { have.len() }
+    for i in 0..n {
+        if !component_matches(want[i], have[i]) { return false }
+    }
+    true
+}
+
+pub fn KeepList.touches(k: KeepList, path: str, home: str) -> bool needs { Sys } {
+    if k.entries.len() == 0 { return false }
+    // The last part stays as it is: deleting a link removes the link, not what it points to.
+    let real = "${realpath_str(path_dirname(path))}/${path_basename(path)}"
+    for i in 0..k.entries.len() {
+        if overlaps(k.entries[i], path) || overlaps(k.entries[i], real) { return true }
+    }
+    false
+}
+
+priv fn parse_line(line: str, home: str) -> Option<str> {
+    let e = line.trim().clone()
+    if e.starts_with("~/") { e = "$home/${e[2..e.len()]}" }
+    while e.len() > 1 && e.ends_with("/") { e = "${e[0..e.len() - 1]}" }
+    if !e.starts_with("/") || e.len() < 2 || e.contains("//") || e.contains("**") { return .None }
+    let parts = e.split("/")
+    for i in 0..parts.len() { if parts[i] == "." || parts[i] == ".." { return .None } }
+    .Some(e)
+}
+
+pub fn load_keep_list(home: str) -> KeepList needs { std.sys.Fs, Sys } {
+    let file = "$home/.config/mac-clean/keep"
+    let none: Vec<str> = []
+    if !lstat_path(file).exists { return KeepList { entries: move none, error: "" } }
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => { return KeepList { entries: move none, error: "can't read the keep list ${short_path(file, home)}" } }
+        std.Malformed { .. } => { return KeepList { entries: move none, error: "can't read the keep list ${short_path(file, home)}" } }
+    }
+    let home_real = realpath_str(home)
+    let entries: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some(e) = parse_line(line, home) else {
+            return KeepList { entries: move none, error: "keep list line ${i + 1} isn't a full path (use ~/ or /, and * within one folder name)" }
+        }
+        let real = realpath_str(e)
+        if real != e { entries.push(move real) }
+        if home_real != home && e.starts_with("$home/") { entries.push("$home_real${e[home.len()..e.len()]}") }
+        entries.push(move e)
+    }
+    KeepList { entries: move entries, error: "" }
+}
+
+test "keep list lines and overlaps" {
+    assert parse_line("~/code/a/", "/Users/t") == .Some("/Users/t/code/a")
+    assert parse_line("code/a", "/Users/t").is_none()
+    assert parse_line("~/code/**/a", "/Users/t").is_none()
+    assert parse_line("~/code/../a", "/Users/t").is_none()
+    provide { Sys } {
+        assert overlaps("/a/b", "/a/b")
+        assert overlaps("/a/b", "/a/b/c")
+        assert overlaps("/a/b/c", "/a/b")
+        assert overlaps("/a/*/c", "/A/x/C/d")
+        assert !overlaps("/a/b", "/a/bc")
+    }
+}

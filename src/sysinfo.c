@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -169,32 +170,99 @@ int32_t mc_tcc_probe(const char *path) {
     return 1;
 }
 
-static int remove_recursive(const char *path) {
+int32_t mc_file_id(const char *path, uint64_t *out_dev, uint64_t *out_ino) {
     struct stat st;
-    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
-    if (!S_ISDIR(st.st_mode)) {
-        return unlink(path) == 0 ? 0 : -1;
+    if (lstat(path, &st) != 0) return -1;
+    *out_dev = (uint64_t)st.st_dev;
+    *out_ino = (uint64_t)st.st_ino;
+    return 0;
+}
+
+/* 1 = matches. Case-insensitive, like the default APFS volume. */
+int32_t mc_glob_match(const char *pattern, const char *name) {
+    return fnmatch(pattern, name, FNM_CASEFOLD) == 0;
+}
+
+static int remove_contents(int fd, dev_t dev);
+
+/* Deletes one name inside an open folder. Links are unlinked, never followed,
+ * and nothing on another volume is touched. */
+static int remove_at(int parent, const char *name, dev_t dev) {
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT ? 0 : -1;
+    if (st.st_dev != dev) return -1;
+    if (!S_ISDIR(st.st_mode)) return unlinkat(parent, name, 0) == 0 || errno == ENOENT ? 0 : -1;
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || opened.st_dev != dev || opened.st_ino != st.st_ino) {
+        close(fd);
+        return -1;
     }
-    DIR *d = opendir(path);
-    if (!d) return -1;
-    int rc = 0;
-    struct dirent *de;
-    size_t plen = strlen(path);
-    while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' ||
-            (de->d_name[1] == '.' && de->d_name[2] == '\0'))) continue;
-        size_t nlen = plen + 1 + strlen(de->d_name) + 1;
-        char *child = malloc(nlen);
-        if (!child) { rc = -1; break; }
-        snprintf(child, nlen, "%s/%s", path, de->d_name);
-        if (remove_recursive(child) != 0) rc = -1;
-        free(child);
+    int rc = remove_contents(fd, dev);
+    close(fd);
+    if (rc != 0) return -1;
+    return unlinkat(parent, name, AT_REMOVEDIR) == 0 ? 0 : -1;
+}
+
+static int remove_contents(int fd, dev_t dev) {
+    int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return -1;
+    DIR *d = fdopendir(dup_fd);
+    if (!d) {
+        close(dup_fd);
+        return -1;
     }
+    int rc, removed;
+    /* Deleting while listing can skip names, so list again until nothing is left to delete. */
+    do {
+        rc = 0;
+        removed = 0;
+        rewinddir(d);
+        struct dirent *de;
+        for (errno = 0; (de = readdir(d)) != NULL; errno = 0) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (remove_at(fd, de->d_name, dev) == 0) removed = 1;
+            else rc = -1;
+        }
+        if (errno != 0) {
+            rc = -1;
+            break;
+        }
+    } while (removed);
     closedir(d);
-    if (rmdir(path) != 0) rc = -1;
     return rc;
 }
 
-int32_t mc_remove_tree(const char *path) {
-    return remove_recursive(path) == 0 ? 0 : -1;
+/* Deletes `path`, but only if it is still the file or folder identified by dev/ino.
+ * 0 = gone, 1 = something else is there now (nothing deleted), -1 = some of it is left. */
+int32_t mc_remove_tree(const char *path, uint64_t dev, uint64_t ino) {
+    char parent[PATH_MAX];
+    if (strlcpy(parent, path, sizeof(parent)) >= sizeof(parent)) return -1;
+    char *slash = strrchr(parent, '/');
+    if (!slash || slash == parent || slash[1] == '\0') return -1;
+    *slash = '\0';
+    const char *name = slash + 1;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return -1;
+    int fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    int32_t rc;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        (uint64_t)st.st_dev != dev || (uint64_t)st.st_ino != ino) rc = 1;
+    else rc = remove_at(fd, name, st.st_dev);
+    close(fd);
+    return rc;
+}
+
+/* Same as mc_remove_tree, but empties the folder and keeps it. */
+int32_t mc_clear_tree(const char *path, uint64_t dev, uint64_t ino) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == EACCES || errno == EPERM ? -1 : 1;
+    struct stat st;
+    int32_t rc;
+    if (fstat(fd, &st) != 0 || (uint64_t)st.st_dev != dev || (uint64_t)st.st_ino != ino) rc = 1;
+    else rc = remove_contents(fd, st.st_dev);
+    close(fd);
+    return rc;
 }

@@ -8,6 +8,7 @@ pub struct ScanItem {
     pub allocated: u64
     pub files: u64
     pub paths: Vec<str>
+    pub ids: Vec<FileId>
     pub action: str
     pub note: str
     pub blocked: str
@@ -347,7 +348,46 @@ priv fn tier_rank(t: str) -> u64 {
     9
 }
 
-pub fn evaluate_rules(home: str, filter_ids: [str]) -> Vec<ScanItem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
+/// Takes kept paths out of everything deletable. A folder that merely contains a kept path is
+/// split into its other children, so the kept branch survives and sizes stay right.
+priv fn apply_keep_list(mut cands: Vec<CandidateRule>, keep: KeepList, home: str) needs { std.sys.Fs, Sys } {
+    if keep.entries.len() == 0 { return }
+    let left: Vec<CandidateRule> = []
+    for i in 0..cands.len() {
+        let c = cands[i].clone()
+        if c.action != "rm" && c.action != "clear" {
+            left.push(move c)
+            continue
+        }
+        let split = false
+        if c.action == "clear" {
+            for j in 0..c.paths.len() { if keep.touches(c.paths[j], home) { split = true } }
+        }
+        let paths: Vec<str> = []
+        for j in 0..c.paths.len() {
+            let p = c.paths[j].clone()
+            if !split {
+                if !keep.touches(p, home) { paths.push(move p) }
+                continue
+            }
+            let children = std.sys.Fs.list(p) catch {
+                std.sys.IoError { .. } => { continue }
+            }
+            for k in 0..children.len() {
+                let .Some(e) = children.get_view(k) else { continue }
+                let child = "$p/${e.name}"
+                if !keep.touches(child, home) { paths.push(move child) }
+            }
+        }
+        if paths.len() == 0 { continue }
+        if split { c.action = "rm" }
+        c.paths = move paths
+        left.push(move c)
+    }
+    cands = move left
+}
+
+pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanItem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
     let now = Sys.now_secs()
     let procs = running_basenames()
     let cands: Vec<CandidateRule> = []
@@ -447,6 +487,16 @@ pub fn evaluate_rules(home: str, filter_ids: [str]) -> Vec<ScanItem> needs { std
     add_if_wanted(mut cands, filter_ids, "hermes", "keep", "Hermes gateway",
         ["$home/.hermes"], "keep", "Kept on purpose.", "", false)
 
+    apply_keep_list(mut cands, keep, home)
+
+    // Remember exactly which files and folders were measured, so clean can refuse replacements.
+    let all_ids: Vec<Vec<FileId>> = []
+    for i in 0..cands.len() {
+        let ids: Vec<FileId> = []
+        for j in 0..cands[i].paths.len() { ids.push(file_id(cands[i].paths[j])) }
+        all_ids.push(move ids)
+    }
+
     // Measure all candidate rules in parallel
     let n = cands.len()
     let idxs: Vec<u64> = []
@@ -463,11 +513,6 @@ pub fn evaluate_rules(home: str, filter_ids: [str]) -> Vec<ScanItem> needs { std
         let .Some(c) = cands.get_view(i) else { continue }
         let .Some(m) = summaries.get_view(i) else { continue }
         if m.physical == 0 && !c.force && c.action != "cmd" { continue }
-        let ps: Vec<str> = []
-        for j in 0..c.paths.len() {
-            let .Some(p) = c.paths.get_cloned(j) else { continue }
-            ps.push(move p)
-        }
         let cs: Vec<str> = []
         for j in 0..c.cmd.len() {
             let .Some(arg) = c.cmd.get_cloned(j) else { continue }
@@ -480,7 +525,8 @@ pub fn evaluate_rules(home: str, filter_ids: [str]) -> Vec<ScanItem> needs { std
             bytes: m.physical,
             allocated: m.allocated,
             files: m.files,
-            paths: move ps,
+            paths: c.paths.clone(),
+            ids: all_ids[i].clone(),
             action: c.action.clone(),
             note: c.note.clone(),
             blocked: c.blocked.clone(),

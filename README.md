@@ -62,6 +62,14 @@ rule / rule list to taste.
 - Running-process guards: Spotify / Slack / Chrome caches and Codex cache are `BLOCKED` while
   the app is running. `.next` directories whose project has a running `next dev/build/start`
   process (matched by process cwd via `lsof`) are skipped.
+- Right before deleting, `clean` checks that each path is still the same file or folder it
+  measured. If it was replaced or turned into a link, it stays and is reported. Links are
+  removed, never followed, and other volumes are never touched.
+- **Keep list:** `~/.config/mac-clean/keep`, one path per line (`~/` allowed, `*` matches within
+  one folder name, `#` starts a comment). Neither the path nor anything in it is ever offered or
+  deleted. If the file can't be read or has a bad line, `scan` and `clean` stop.
+- If anything can't be deleted, the item is marked `FAIL`, only the space really freed is
+  counted, and `clean` exits with 1.
 - `t3-scratch-old` never touches the current session's working directory.
 - `call` and `keep` items are never deleted via `--tier`; they need explicit IDs and the
   user's approval. `manual` items are never auto-deleted.
@@ -107,7 +115,8 @@ report before/after `df`.
 }
 ```
 
-`clean ID --yes --json` returns `{dry_run, before, after, freed_measured, df_delta, results}`.
+`clean ID --yes --json` returns `{dry_run, before, after, freed_measured, results}`; each result
+has `ok`, `bytes`, `paths`, `skipped` and `errors`.
 
 ## Extending
 
@@ -129,7 +138,8 @@ Test with `mac-clean scan --tier <tier>` and `mac-clean clean <id>` (dry run).
 ## Tests
 
 ```sh
-python3 tests/test_old_claude.py   # regression tests for the old-claude-versions rule
+python3 tests/test_old_claude.py    # the old-claude-versions rule
+python3 tests/test_safe_delete.py   # identity check, keep list, failure reports (throwaway homes)
 ```
 
 ## License

@@ -13,6 +13,8 @@ pub struct ScanItem {
     pub note: str
     pub blocked: str
     pub cmd: Vec<str>
+    /// Size of each path when the rule offers separate folders, otherwise empty.
+    pub per_path: Vec<i64>
 }
 
 pub struct CandidateRule {
@@ -25,6 +27,8 @@ pub struct CandidateRule {
     pub blocked: str
     pub cmd: Vec<str>
     pub force: bool
+    /// Set by rules that already know their sizes, one per path.
+    pub measured: Option<MeasureSummary> = .None
 }
 
 priv fn want_id(id: str, filter_ids: [str]) -> bool {
@@ -229,51 +233,6 @@ priv fn rule_t3_scratch(home: str, now: i64) -> Option<CandidateRule> needs { st
     })
 }
 
-priv fn find_named_dirs(root: str, target_name: str, depth: u64, max_depth: u64, mut out: Vec<str>) needs { std.sys.Fs, Sys } {
-    if depth >= max_depth { return }
-    let entries = std.sys.Fs.list(root) catch {
-        std.sys.IoError { .. } => { return }
-    }
-    for i in 0..entries.len() {
-        let .Some(e) = entries.get_view(i) else { continue }
-        if e.kind != .Dir { continue }
-        let child = "$root/${e.name}"
-        if e.name == target_name {
-            let st = lstat_path(child)
-            if st.exists && st.kind == 2 { out.push(child) }
-            continue
-        }
-        if e.name == "node_modules" || e.name == ".git" || e.name == ".next" { continue }
-        find_named_dirs(child, target_name, depth + 1, max_depth, mut out)
-    }
-}
-
-priv fn rule_stale_next(home: str) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
-    let found: Vec<str> = []
-    find_named_dirs("$home/code", ".next", 0, 7, mut found)
-    find_named_dirs("$home/.t3/worktrees", ".next", 0, 7, mut found)
-    let cwd = realpath_str(get_cwd_str())
-    let stale: Vec<str> = []
-    for i in 0..found.len() {
-        let .Some(p) = found.get_view(i) else { continue }
-        let proj = path_dirname(p)
-        if cwd == proj || cwd.starts_with("$proj/") { continue }
-        stale.push(p.to_owned())
-    }
-    if stale.len() == 0 { return .None }
-    .Some(CandidateRule {
-        id: "stale-next",
-        tier: "rebuildable",
-        title: "Stale Next.js build output (.next)",
-        paths: move stale,
-        action: "rm",
-        note: "`next build`/`next dev` recreates them.",
-        blocked: "",
-        cmd: [],
-        force: false,
-    })
-}
-
 priv fn rule_downloads_old(home: str, now: i64) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
     let base = "$home/Downloads"
     let cutoff = now - 10 * 86400
@@ -460,8 +419,11 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanI
     if want_id("t3-scratch-old", filter_ids) {
         if rule_t3_scratch(home, now) is .Some(r) { cands.push(move r) }
     }
-    if want_id("stale-next", filter_ids) {
-        if rule_stale_next(home) is .Some(r) { cands.push(move r) }
+    let want_next = want_id("stale-next", filter_ids)
+    let want_rest = want_id("project-leftovers", filter_ids)
+    if want_next || want_rest {
+        let some = rule_leftovers(home, now, keep, want_next, want_rest)
+        for i in 0..some.len() { cands.push(some[i].clone()) }
     }
     if want_id("old-claude-versions", filter_ids) {
         if rule_old_claude(home) is .Some(r) { cands.push(move r) }
@@ -505,6 +467,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanI
         let .Some(c) = cands.get_view(i) else {
             return MeasureSummary { physical: 0, allocated: 0, files: 0, per_physical: [] }
         }
+        if c.measured is .Some(m) { return m.clone() }
         measure_paths(c.paths.view_of())
     })
 
@@ -531,6 +494,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanI
             note: c.note.clone(),
             blocked: c.blocked.clone(),
             cmd: move cs,
+            per_path: if c.measured.is_some() { m.per_physical.clone() } else { [] },
         })
     }
 

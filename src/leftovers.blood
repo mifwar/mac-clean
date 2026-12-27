@@ -1,0 +1,382 @@
+namespace mac_clean
+
+/// Build output and installed dependencies in project folders that nobody has touched for a week.
+/// A folder is only offered when everything below is proven; any doubt keeps it:
+/// a build file next to it can recreate it, git ignores it and tracks nothing in it, it holds no
+/// git repository or release files, no process works in the repository, and deleting it can't
+/// spread to another Mac through Syncthing.
+const WEEK: i64 = 604800
+const MAX_DEPTH: u64 = 10
+
+priv struct Leftover {
+    path: str
+    name: str
+    top: str
+    slot: i32
+    bytes: i64
+    allocated: u64
+    files: u64
+    why: str
+}
+
+priv struct Hunt { found: Vec<Leftover>, dirs: Vec<str> }
+
+/// Folders shared with another device, and whether each could be understood.
+priv struct Shared { path: str, ignores: Vec<str> }
+
+priv fn is_leftover_name(n: str) -> bool {
+    let all: Vec<str> = ["node_modules", ".next", ".turbo", ".expo", ".astro", ".svelte-kit", ".nuxt",
+        "dist", "build", "target", ".build", ".gradle", "venv", ".venv"]
+    all.contains(n)
+}
+
+priv fn has_any(names: Set<str>, wanted: Vec<str>) -> bool {
+    for i in 0..wanted.len() { if names.contains(wanted[i]) { return true } }
+    false
+}
+
+/// `names` is what lies next to the folder.
+priv fn can_be_rebuilt(dir: str, name: str, names: Set<str>) -> bool needs { std.sys.Fs, Sys } {
+    let gradle: Vec<str> = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+    if name == "target" { return has_any(names, ["Cargo.toml", "pom.xml"]) }
+    if name == ".build" { return names.contains("Package.swift") }
+    if name == ".gradle" { return has_any(names, gradle) }
+    if name == "venv" || name == ".venv" {
+        return lstat_path("$dir/$name/pyvenv.cfg").exists
+            && has_any(names, ["requirements.txt", "pyproject.toml", "Pipfile", "setup.py", "uv.lock"])
+    }
+    if name == "dist" || name == "build" {
+        if has_any(names, ["pyproject.toml", "setup.py"]) { return true }
+        if name == "build" && (has_any(names, gradle) || has_any(names, ["pubspec.yaml", "CMakeLists.txt"])) { return true }
+        if !names.contains("package.json") { return false }
+        let text = std.sys.Fs.read_text("$dir/package.json") catch {
+            std.sys.IoError { .. } => { return false }
+            std.Malformed { .. } => { return false }
+        }
+        return text.contains("\"build")
+    }
+    names.contains("package.json")
+}
+
+priv fn has_lockfile(dir: str, top: str) -> bool needs { Sys } {
+    let locks: Vec<str> = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]
+    let at = dir.clone()
+    loop {
+        for i in 0..locks.len() { if lstat_path("$at/${locks[i]}").exists { return true } }
+        if at == top || at.len() < 2 { return false }
+        at = path_dirname(at)
+    }
+}
+
+priv fn git_top(dir: str, home: str) -> str needs { Sys } {
+    let at = dir.clone()
+    while at.len() > home.len() {
+        if lstat_path("$at/.git").exists { return at }
+        at = path_dirname(at)
+    }
+    ""
+}
+
+/// Lists one folder: leftovers in it, and the folders still to look in.
+priv fn look_in(dir: str) -> Hunt needs { std.sys.Fs, Sys } {
+    let h = Hunt { found: [], dirs: [] }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => { return h }
+    }
+    let names: Set<str> = Set.new()
+    for i in 0..entries.len() { let _ = names.insert(entries[i].name.clone()) }
+    for i in 0..entries.len() {
+        let .Some(e) = entries.get_view(i) else { continue }
+        if e.kind != .Dir || e.name == ".git" { continue }
+        let child = "$dir/${e.name}"
+        if is_leftover_name(e.name) && can_be_rebuilt(dir, e.name, names) {
+            h.found.push(Leftover { path: child, name: e.name.clone(), top: "", slot: -1, bytes: 0, allocated: 0, files: 0, why: "" })
+        } else if e.name != "node_modules" {
+            h.dirs.push(child)
+        }
+    }
+    h
+}
+
+/// One level at a time, all folders of a level in parallel.
+priv fn hunt(roots: Vec<str>) -> Vec<Leftover> needs { std.sys.Fs, std.tasks.Tasks, Sys } {
+    let found: Vec<Leftover> = []
+    let level = roots.clone()
+    for _ in 0..MAX_DEPTH {
+        if level.len() == 0 { break }
+        let hunts = std.tasks.par_map(level.view_of(), { d => look_in(d) })
+        let next: Vec<str> = []
+        for i in 0..hunts.len() {
+            for j in 0..hunts[i].found.len() { found.push(hunts[i].found[j].clone()) }
+            for j in 0..hunts[i].dirs.len() { next.push(hunts[i].dirs[j].clone()) }
+        }
+        level = move next
+    }
+    found
+}
+
+priv fn git_lines(top: str, verb: Vec<str>, paths: Vec<str>) -> Option<Vec<str>> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/git")
+    let base: Vec<str> = ["-C", top.clone(), "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"]
+    for i in 0..base.len() { cmd.args.push(base[i].clone()) }
+    for i in 0..verb.len() { cmd.args.push(verb[i].clone()) }
+    cmd.args.push("--")
+    for i in 0..paths.len() { cmd.args.push(paths[i].clone()) }
+    try {
+        let r = std.sys.Process.run(cmd)?
+        .Some(r.stdout.lines())
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+/// For the leftovers of one repository: true where git ignores the folder and tracks nothing in it.
+priv fn git_allows(top: str, paths: Vec<str>) -> Vec<bool> needs { std.sys.Process } {
+    let rel: Vec<str> = []
+    for i in 0..paths.len() { rel.push("${paths[i][top.len() + 1..paths[i].len()]}") }
+    let out: Vec<bool> = []
+    let ignored = git_lines(top, ["check-ignore"], rel)
+    let tracked = git_lines(top, ["ls-files"], rel)
+    for i in 0..rel.len() {
+        let ok = false
+        if ignored is .Some(ig) {
+            if tracked is .Some(tr) {
+                ok = ig.contains(rel[i])
+                let inside = "${rel[i]}/"
+                for k in 0..tr.len() { if tr[k].starts_with(inside) { ok = false } }
+            }
+        }
+        out.push(ok)
+    }
+    out
+}
+
+priv fn attribute(tag: str, name: str) -> str {
+    let mark = " $name=\""
+    let at = tag.find(mark) catch { NotFound { .. } => { return "" } }
+    let rest: str = "${tag[at + mark.len()..tag.len()]}"
+    let end = rest.find("\"") catch { NotFound { .. } => { return "" } }
+    let raw: str = "${rest[0..end]}"
+    raw.replace("&#34;", "\"").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Folder names a .stignore surely ignores at any depth. Stops at the first line it can't judge,
+/// because a later `!` or `#include` could change the answer.
+priv fn plain_ignores(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim().clone()
+        if l.is_empty() || l.starts_with("//") { continue }
+        if l.starts_with("!") || l.starts_with("#") { return out }
+        while l.starts_with("(?d)") || l.starts_with("(?i)") { l = "${l[4..l.len()]}" }
+        if l.starts_with("**/") { l = "${l[3..l.len()]}" }
+        if !l.contains("/") { out.push(l) }
+    }
+    out
+}
+
+/// None when Syncthing is set up but its settings can't be read.
+priv fn shared_folders(home: str) -> Option<Vec<Shared>> needs { std.sys.Fs, Sys } {
+    let out: Vec<Shared> = []
+    let file = "$home/Library/Application Support/Syncthing/config.xml"
+    if !lstat_path(file).exists { return .Some(out) }
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let parts = text.split("<folder ")
+    for i in 1..parts.len() {
+        let body = parts[i].split("</folder>")[0].clone()
+        // Every folder lists this Mac too, so one device means it isn't shared.
+        if body.count("<device ") < 2 { continue }
+        let path = attribute(" ${body.split(">")[0]}", "path")
+        if path == "~" || path.starts_with("~/") { path = "$home${path[1..path.len()]}" }
+        while path.len() > 1 && path.ends_with("/") { path = "${path[0..path.len() - 1]}" }
+        if !path.starts_with("/") { return .None }
+        let ignores: Vec<str> = std.sys.Fs.read_text("$path/.stignore").lines() catch {
+            std.sys.IoError { .. } => []
+            std.Malformed { .. } => []
+        }
+        out.push(Shared { path: realpath_str(path), ignores: plain_ignores(std.text.join(ignores, "\n")) })
+    }
+    .Some(out)
+}
+
+priv fn spreads(shared: Vec<Shared>, path: str) -> bool needs { Sys } {
+    for i in 0..shared.len() {
+        let root = "${shared[i].path}/"
+        if !path.starts_with(root) { continue }
+        let parts = "${path[root.len()..path.len()]}".split("/")
+        let ignored = false
+        for k in 0..parts.len() { if shared[i].ignores.contains(parts[k]) { ignored = true } }
+        if !ignored { return true }
+    }
+    false
+}
+
+/// Working folders and programs of running processes; None when they can't be listed.
+priv fn busy_paths() -> Option<Vec<str>> needs { Sys } {
+    let cap: u64 = 1048576
+    let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let n = Sys.busy_paths(mut buf.slice_mut(0, cap), cap.to_i32())
+    if n <= 0 || n.to_u64() > cap { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(text.lines())
+}
+
+priv fn is_busy(busy: Vec<str>, top: str) -> bool {
+    let inside = "$top/"
+    for i in 0..busy.len() { if busy[i] == top || busy[i].starts_with(inside) { return true } }
+    false
+}
+
+priv fn scan_tree(l: Leftover, now: i64) -> Leftover needs { Sys } {
+    let out = l.clone()
+    let facts: Vec<i64> = std.Vec.filled(5, 0i64)
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(l.path) catch {
+            std.Malformed { .. } => {
+                out.why = "unreadable"
+                return out
+            }
+        }
+        out.slot = Sys.tree_scan(cpath, mut facts.slice_mut(0, 5), now - WEEK, if l.name == ".build" { 1 } else { 0 })
+    }
+    out.files = facts[0].to_u64()
+    out.allocated = facts[1].to_u64()
+    let release = l.name == "dist" || l.name == "build" || l.name == "target"
+    if out.slot >= 0 && facts[2] > now - WEEK {
+        out.why = "used this week"
+    } else if out.slot < 0 || facts[3] != 0 {
+        out.why = "unreadable"
+    } else if facts[4] & 1 != 0 {
+        out.why = "holding a git repository"
+    } else if release && facts[4] & 2 != 0 {
+        out.why = "holding release files"
+    } else {
+        out.bytes = freeable([out.slot])
+    }
+    out
+}
+
+priv fn freeable(slots: Vec<i32>) -> i64 needs { Sys } {
+    if slots.len() == 0 { return 0 }
+    Sys.tree_freeable(slots.slice(0, slots.len()), slots.len().to_i32())
+}
+
+priv fn reasons(all: Vec<Leftover>, next: bool) -> str {
+    let order: Vec<str> = ["used this week", "in use", "not ignored by git", "without a lockfile", "holding release files",
+        "holding a git repository", "synced to another Mac", "on your keep list", "unreadable"]
+    let out: Vec<str> = []
+    for i in 0..order.len() {
+        let n = 0u64
+        for k in 0..all.len() { if (all[k].name == ".next") == next && all[k].why == order[i] { n += 1 } }
+        if n > 0 { out.push("$n ${order[i]}") }
+    }
+    if out.len() == 0 { "" } else { " Kept: ${std.text.join(out, ", ")}." }
+}
+
+priv fn to_rule(all: Vec<Leftover>, next: bool) -> Option<CandidateRule> needs { Sys } {
+    let some: Vec<Leftover> = []
+    for i in 0..all.len() { if (all[i].name == ".next") == next && all[i].why.is_empty() { some.push(all[i].clone()) } }
+    if some.len() == 0 { return .None }
+    some.sort_by { a, b =>
+        if a.bytes > b.bytes { return .Less }
+        if a.bytes < b.bytes { return .Greater }
+        .Equal
+    }
+    let paths: Vec<str> = []
+    let per: Vec<i64> = []
+    let slots: Vec<i32> = []
+    let m = MeasureSummary { physical: 0, allocated: 0, files: 0, per_physical: [] }
+    for i in 0..some.len() {
+        paths.push(some[i].path.clone())
+        per.push(some[i].bytes)
+        slots.push(some[i].slot)
+        m.allocated += some[i].allocated
+        m.files += some[i].files
+    }
+    m.physical = freeable(slots)
+    m.per_physical = move per
+    .Some(CandidateRule {
+        id: if next { "stale-next" } else { "project-leftovers" },
+        tier: "rebuildable",
+        title: if next { "Next.js build output unused for 7 days (.next)" } else { "Project build output and dependencies unused for 7 days" },
+        paths: move paths,
+        action: "rm",
+        note: "Ignored by git; the project's own install or build recreates them.${reasons(all, next)}",
+        blocked: "",
+        cmd: [],
+        force: true,
+        measured: .Some(m),
+    })
+}
+
+/// The `project-leftovers` and `stale-next` rules, from one scan.
+pub fn rule_leftovers(home: str, now: i64, keep: KeepList, want_next: bool, want_rest: bool) -> Vec<CandidateRule> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
+    let real = realpath_str(home)
+    let found: Vec<Leftover> = []
+    let seen = hunt(["$real/code", "$real/.t3/worktrees"])
+    for i in 0..seen.len() { if if seen[i].name == ".next" { want_next } else { want_rest } { found.push(seen[i].clone()) } }
+
+    let busy = busy_paths()
+    let shared = shared_folders(real)
+    let tops: Map<str, Vec<str>> = Map.new()
+    for i in 0..found.len() {
+        let dir = path_dirname(found[i].path)
+        let top = git_top(dir, real)
+        found[i].top = top.clone()
+        found[i].why = if keep.touches(found[i].path, home) {
+            "on your keep list"
+        } else if top.is_empty() {
+            "not ignored by git"
+        } else if found[i].name == "node_modules" && !has_lockfile(dir, top) {
+            "without a lockfile"
+        } else if busy.is_none() || is_busy(busy ?? [], top) {
+            "in use"
+        } else if shared.is_none() || spreads(shared ?? [], found[i].path) {
+            "synced to another Mac"
+        } else {
+            ""
+        }
+        if found[i].why.is_empty() {
+            let list = tops.get_cloned(top) ?? []
+            list.push(found[i].path.clone())
+            tops.insert(top, list)
+        }
+    }
+
+    let names = tops.keys()
+    let answers = std.tasks.par_map(names.view_of(), { t => git_allows(t, tops.get_cloned(t) ?? []) })
+    let allowed: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let paths = tops.get_cloned(names[i]) ?? []
+        for k in 0..paths.len() { if answers[i][k] { let _ = allowed.insert(paths[k].clone()) } }
+    }
+    for i in 0..found.len() {
+        if found[i].why.is_empty() && !allowed.contains(found[i].path) { found[i].why = "not ignored by git" }
+    }
+
+    let done = std.tasks.par_map(found.view_of(), { l => if l.why.is_empty() { scan_tree(l, now) } else { l.clone() } })
+    let out: Vec<CandidateRule> = []
+    if want_next { if to_rule(done, true) is .Some(r) { out.push(move r) } }
+    if want_rest { if to_rule(done, false) is .Some(r) { out.push(move r) } }
+    out
+}
+
+test "syncthing ignores and shared paths" {
+    let t = "// note\n(?d)**/node_modules\n.git\nsub/dir\n/rooted\n!keep\nbuild\n"
+    assert plain_ignores(t) == ["node_modules", ".git"]
+    provide { Sys } {
+        let s: Vec<Shared> = [Shared { path: "/a/b", ignores: ["node_modules"] }]
+        assert !spreads(s, "/a/b/x/node_modules")
+        assert spreads(s, "/a/b/x/dist")
+        assert !spreads(s, "/a/bc/dist")
+    }
+    assert attribute(" id=\"x\" path=\"/a &amp; b\"", "path") == "/a & b"
+}

@@ -31,7 +31,7 @@ missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system py
    T3 Code / agent host unlocks them. Never work around TCC.
 2. `mac-clean scan` (add `--json` for structured data) — ranked candidates, ~1 min:
    - `safe` — pure cache/scratch, regenerates on its own, no user data.
-   - `rebuildable` — costs a redownload or rebuild (stale `.next`, old Claude/Codex builds,
+   - `rebuildable` — costs a redownload or rebuild (`project-leftovers`, stale `.next`, old Claude/Codex builds,
      gradle/playwright caches, old tool versions).
    - `call` — user data / apps / stacks: ASK the user (worktrees, Codex/Claude history,
      Downloads, Apple container data, simulators, Android NDK/AVDs, Trash).
@@ -42,7 +42,9 @@ missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system py
    Do not delete anything yet.
 4. After explicit approval only:
    - `mac-clean clean --tier safe --yes` or `mac-clean clean ID [ID...] --yes`
-   - `mac-clean clean stale-next --yes` (stale `.next` builds; active servers are skipped)
+   - `mac-clean clean project-leftovers` lists each folder and why others were kept: show the user
+     the list, then add `--yes`. `stale-next` is the same for `.next`. To leave some out, put
+     them on the keep list (ask first)
    - `call` items need explicit IDs (e.g. `mac-clean clean codex-sessions-old downloads-old --yes`).
    `clean` without `--yes` is a dry run.
 5. Report `removed X measured · disk free A -> B` (printed by `clean`). If df barely moved,
@@ -64,7 +66,7 @@ missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system py
   big; cloud placeholders (iCloud, Google Drive) and mounted disk images are not real local
   usage. `mac-clean` reports physical extents from `phys.c`, and `--json` includes `allocated`
   (du-like) next to `bytes` (physical) so you can compare.
-- `.next` with a running Next server is skipped automatically (process cwd via `lsof`). Never
+- `.next` and project leftovers are skipped while any process works in that repository, or if used in the last 7 days. Never
   delete `.next` of an active project. Next builds do not use APFS clones (`cp -c` only shares
   blocks at copy time), so deleting stale `.next` is the right move; active ones rebuild in minutes.
 - Running apps guard: Spotify/Slack/Chrome caches and Codex cache are `BLOCKED` while the app

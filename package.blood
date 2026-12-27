@@ -22,9 +22,12 @@ Package {
             "mc_glob_match",
             "mc_remove_tree",
             "mc_clear_tree",
+            "mc_tree_scan",
+            "mc_tree_freeable",
+            "mc_busy_paths",
         ]
         macos: Link {
-            c_sources: ["src/sysinfo.c"]
+            c_sources: ["src/sysinfo.c", "src/tree.c"]
             c_flags: ["-O2"]
         }
     }

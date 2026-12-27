@@ -149,6 +149,11 @@ pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: b
             errors.push("${short_path(p, home)}: refused ($reason)")
             continue
         }
+        if it.per_path.len() > 0 {
+            let problem = remove_checked(p, it.ids[i], false)
+            if problem.is_empty() { removed += it.per_path[i] } else { errors.push("${short_path(p, home)}: $problem") }
+            continue
+        }
         let single: Vec<str> = [p.clone()]
         let had = measure_paths(single.view_of()).physical
         let problem = remove_checked(p, it.ids[i], is_clear)
@@ -158,6 +163,8 @@ pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: b
         if !problem.is_empty() { errors.push("${short_path(p, home)}: $problem") }
     }
 
+    // Together the folders can free more than each alone, when they share blocks.
+    if it.per_path.len() > 0 && errors.len() == 0 { removed = it.bytes }
     CleanResult {
         id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
         ok: errors.len() == 0, dry_run: false, bytes: removed, would_bytes: 0,

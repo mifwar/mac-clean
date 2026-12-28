@@ -26,6 +26,8 @@ pub struct CandidateRule {
     pub blocked: str
     /// Set by rules that already know their sizes, one per path.
     pub measured: Option<MeasureSummary> = .None
+    /// Set by rules that offer programs instead of files, one per path.
+    pub ids: Vec<FileId> = []
 }
 
 /// What every rule needs to know about this Mac. `ids` limits the run to some rules; empty means all.
@@ -84,7 +86,8 @@ priv fn tier_rank(t: str) -> u64 {
     if t == "safe" { return 0 }
     if t == "rebuildable" { return 1 }
     if t == "call" { return 2 }
-    if t == "keep" { return 3 }
+    if t == "memory" { return 3 }
+    if t == "keep" { return 4 }
     9
 }
 
@@ -134,13 +137,18 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList, deletable_on
     add_old_versions(w, mut cands)
     add_personal(w, mut cands)
     add_projects(w, keep, deletable_only, mut cands)
-    if deletable_only { cands.retain { c => c.action == "rm" || c.action == "clear" } }
+    add_leftover_programs(w, keep, mut cands)
+    if deletable_only { cands.retain { c => c.action == "rm" || c.action == "clear" || c.action == "end" } }
     apply_keep_list(mut cands, keep, home)
 
     // Remember exactly which files and folders were measured, so clean can refuse replacements.
     let all_ids: Vec<Vec<FileId>> = []
     for i in 0..cands.len() {
         let ids: Vec<FileId> = []
+        if cands[i].ids.len() > 0 {
+            all_ids.push(cands[i].ids.clone())
+            continue
+        }
         for j in 0..cands[i].paths.len() { ids.push(file_id(cands[i].paths[j])) }
         all_ids.push(move ids)
     }
@@ -174,7 +182,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList, deletable_on
             action: c.action.clone(),
             note: c.note.clone(),
             blocked: c.blocked.clone(),
-            per_path: if c.action == "rm" { m.per_physical.clone() } else { [] },
+            per_path: if c.action == "rm" || c.action == "end" { m.per_physical.clone() } else { [] },
         })
     }
 

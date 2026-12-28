@@ -148,7 +148,9 @@ def case_preview_deletes_nothing(home):
     setup(home)
     t = Term(home, "-n")
     t.read(until="enter preview")
-    assert "DRY RUN" in t.key(b"\r", until="DRY RUN")
+    out = t.key(b"\r", until="without -n")
+    assert "DRY RUN" in out and "in total" in out, out
+    assert "--yes" not in out and "paths)" not in out, out
     assert t.end() == 0 and os.path.exists(home + "/.npm/_npx/f")
 
 

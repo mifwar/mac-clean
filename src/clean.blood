@@ -135,6 +135,17 @@ pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: b
 
     let removed: i64 = 0
     let errors: Vec<str> = []
+    if it.action == "end" {
+        for i in 0..it.paths.len() {
+            let problem = end_program(it.paths[i], it.ids[i])
+            if problem.is_empty() { removed += it.per_path[i] } else { errors.push("${it.paths[i]}: $problem") }
+        }
+        return CleanResult {
+            id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
+            ok: errors.len() == 0, dry_run: false, bytes: removed, would_bytes: 0,
+            skipped: "", paths: move paths_copy, errors: move errors,
+        }
+    }
     let is_clear = it.action == "clear"
     for i in 0..it.paths.len() {
         let .Some(p) = it.paths.get_cloned(i) else { continue }

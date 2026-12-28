@@ -26,7 +26,7 @@ priv struct Choice { item: ScanItem, ticks: Vec<bool>, open: bool }
 @derive(Copy)
 priv struct Row { choice: u64, part: i64 }
 
-priv fn can_open(it: ScanItem) -> bool { it.per_path.len() > 1 }
+priv fn can_open(it: ScanItem) -> bool { it.per_path.len() > 1 || it.action == "end" }
 
 priv fn Choice.ticked(c: Choice) -> u64 {
     let n = 0u64
@@ -76,6 +76,7 @@ priv fn pad_left(s: str, width: u64) -> str {
 priv fn tier_title(t: str) -> str {
     if t == "safe" { return "Safe: comes back by itself" }
     if t == "rebuildable" { return "Rebuildable: costs a download or a build" }
+    if t == "memory" { return "Memory: programs left running" }
     "Yours: look before you tick"
 }
 
@@ -116,14 +117,16 @@ priv fn draw_list(all: Vec<Choice>, rows: Vec<Row>, at: u64, home: str, color: b
     (lines, cursor)
 }
 
-priv fn total(all: Vec<Choice>) -> (i64, u64) {
+/// Disk space, memory, and number of places ticked.
+priv fn total(all: Vec<Choice>) -> (i64, i64, u64) {
     let bytes = 0i64
+    let memory = 0i64
     let places = 0u64
     for i in 0..all.len() {
-        bytes += all[i].bytes()
+        if all[i].item.action == "end" { memory += all[i].bytes() } else { bytes += all[i].bytes() }
         places += all[i].ticked()
     }
-    (bytes, places)
+    (bytes, memory, places)
 }
 
 priv fn show(lines: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -149,11 +152,11 @@ priv fn choose(mut all: Vec<Choice>, home: str, color: bool, dry_run: bool) -> b
         if cursor >= top + room { top = cursor + 1 - room }
         if top + room > lines.len() { top = if lines.len() > room { lines.len() - room } else { 0 } }
         if at == 0 { top = 0 }
-        let (bytes, places) = total(all)
-        let screen: Vec<str> = ["  ${style(color, "1", "mac-clean")}  ${fmt_gib(get_disk_info().free)} free", ""]
+        let (bytes, memory, places) = total(all)
+        let screen: Vec<str> = ["  ${style(color, "1", "mac-clean")}  ${fmt_gib(get_disk_info().free)} free · ${fmt_gib(get_swap_info().used)} of swap in use", ""]
         for i in top..lines.len() { if i < top + room { screen.push(lines[i].clone()) } }
-        screen.push("")
-        screen.push("  ${style(color, "1", "${fmt_bytes(bytes)} ticked")}   space tick · → open · a all · enter ${if dry_run { "preview" } else { "delete" }} · q quit")
+        screen.push(if top + room < lines.len() { "  ↓ ${lines.len() - top - room} more below" } else { "" })
+        screen.push("  ${style(color, "1", "${fmt_bytes(bytes)} ticked${if memory > 0 { " + ${fmt_bytes(memory)} memory" } else { "" }}")}   space tick · → open · a all · enter ${if dry_run { "preview" } else { "delete" }} · q quit")
         show(screen)?
 
         let key = Sys.read_key()
@@ -186,16 +189,19 @@ priv fn choose(mut all: Vec<Choice>, home: str, color: bool, dry_run: bool) -> b
             for i in 0..all.len() { if all[i].item.tier == tier { all[i].set(on) } }
         }
         if (key == 13 || key == 10) && places > 0 {
-            if dry_run || confirm(all, bytes, color)? { return true }
+            if dry_run || confirm(all, bytes, memory, color)? { return true }
         }
     }
 }
 
-priv fn confirm(all: Vec<Choice>, bytes: i64, color: bool) -> bool needs { std.sys.Stdio, Sys } fails { std.sys.IoError } {
+priv fn confirm(all: Vec<Choice>, bytes: i64, memory: i64, color: bool) -> bool needs { std.sys.Stdio, Sys } fails { std.sys.IoError } {
     Sys.term_drain()
     loop {
         let height = Sys.term_rows().to_u64()
-        let lines: Vec<str> = ["", "  ${style(color, "1", "Delete ${fmt_bytes(bytes)} for good?")} It doesn't go to the Trash.", ""]
+        let lines: Vec<str> = [""]
+        if bytes > 0 { lines.push("  ${style(color, "1", "Delete ${fmt_bytes(bytes)} for good?")} It doesn't go to the Trash.") }
+        if memory > 0 { lines.push("  ${style(color, "1", "End programs using ${fmt_bytes(memory)} of memory?")} They quit now.") }
+        lines.push("")
         let hidden = 0u64
         for i in 0..all.len() {
             let n = all[i].ticked()
@@ -206,10 +212,15 @@ priv fn confirm(all: Vec<Choice>, bytes: i64, color: bool) -> bool needs { std.s
             }
             let part = if n < all[i].ticks.len() { "  ($n of ${all[i].ticks.len()})" } else { "" }
             lines.push("  ${pad_left(fmt_bytes(all[i].bytes()), 7)}  ${plain(all[i].item.title)}$part")
+            for k in 0..all[i].ticks.len() {
+                if all[i].item.action == "end" && all[i].ticks[k] && has_unsaved(all[i].item.paths[k]) {
+                    lines.push("           ${style(color, "33", plain(all[i].item.paths[k]))}")
+                }
+            }
         }
         if hidden > 0 { lines.push("           and $hidden more") }
         lines.push("")
-        lines.push("  ${style(color, "1", "y")} delete · any other key goes back")
+        lines.push("  ${style(color, "1", "y")} yes · any other key goes back")
         show(lines)?
         let key = Sys.read_key()
         if key == RESIZED { continue }
@@ -271,7 +282,7 @@ pub fn cmd_pick(home: str, dry_run: bool) -> u8 needs { std.sys.Env, std.sys.Fs,
         if it.bytes < 1048576 { continue }
         let n = if can_open(it) { it.per_path.len() } else { 1 }
         let on = it.tier == "safe" && it.blocked.is_empty()
-        all.push(Choice { item: move it, ticks: std.Vec.filled(n, on), open: false })
+        all.push(Choice { open: it.action == "end", item: move it, ticks: std.Vec.filled(n, on) })
     }
     if all.len() == 0 {
         std.sys.Stdio.write_out("Nothing worth deleting.\n")?
@@ -291,7 +302,7 @@ pub fn cmd_pick(home: str, dry_run: bool) -> u8 needs { std.sys.Env, std.sys.Fs,
     Sys.progress_start(c"Checking again")
     let (items, lost) = still_offered(all, home, again)
     Sys.progress_stop()
-    let code = run_clean(home, items, dry_run, false)?
+    let code = run_clean(home, items, dry_run, false, true)?
     if lost > 0 { std.sys.Stdio.write_out("$lost ${if lost == 1 { "place was" } else { "places were" }} left alone: changed or in use since the list was made.\n")? }
     code
 }

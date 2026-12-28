@@ -26,6 +26,7 @@ Requires [Blood](https://blood-lang.org) (`v0.0.23+`) and `clang` (Xcode CLT) to
 | `mac-clean -n` | the same list, but only shows what would go |
 | `mac-clean status [--json]` | disk free/total, swap used, uptime, Full Disk Access check |
 | `mac-clean scan [--json] [--tier T] [--no-keep]` | ranked candidates in tiers, with notes and guards |
+| `mac-clean memory [--top N]` | swap, the biggest programs with their helpers, and programs left running |
 | `mac-clean discover [PATH] [--top N] [--json]` | largest children of a directory (clone-aware) |
 | `mac-clean clean ID... [--tier safe\|rebuildable] [--yes] [--json]` | dry-run unless `--yes`; re-evaluates rules before deleting |
 
@@ -50,6 +51,8 @@ is piped or captured, so agents and `--json` see no change. `MAC_CLEAN_PROGRESS=
   unused for 7 days, Claude Code sessions >14 days, Codex sessions >30 days, Downloads
   installers/archives >10 days, Android NDK and emulators, Trash. Agent worktrees, simulator
   devices and Apple container data are only listed.
+- **memory** — programs left running after their parent ended (see below). Never ticked beforehand
+  and never included in `--tier`.
 - **keep** — listed so nobody proposes them again: Steam, Ardia cache, Codex runtimes, Hugging
   Face cache, nvim state, T3 provider bundles, Hermes, WhatsApp media (use `wa-stash`).
 
@@ -99,6 +102,21 @@ A folder is offered only when all of this holds; any doubt keeps it:
 Sizes are what deleting really frees: hard links and APFS clones count only when every copy is
 among the offered folders.
 
+## Programs left running
+
+Memory that doesn't fit is written to swap files, which take disk space. The Memory group lists
+programs of yours that use 50 MB or more, whose parent is gone, and that macOS (launchd) doesn't
+manage: Neovim without a window, idle Gradle and Kotlin daemons, language servers, dev servers,
+test browsers, and anything else, which may run on purpose.
+
+- Memory includes what is compressed or swapped out, and everything the program started.
+- For Neovim it names files with unsaved changes. Such a Neovim is asked to quit but never forced;
+  the changes stay in its recovery file (`nvim -r FILE`). Others are forced after 5 seconds.
+- Right before ending one, it checks that it is still the same program and still has no parent.
+- Apps, terminal sessions (tmux, screen, zellij), ssh and key agents are never offered. Put a
+  program's path or working folder on the keep list to hide it.
+- Arguments are not shown, because they can hold passwords.
+
 ## How sizes are measured
 
 `scan`, `clean` and the list show what deleting really frees: hard links and clones count only
@@ -139,7 +157,7 @@ report before/after `df`.
 }
 ```
 
-`clean ID --yes --json` returns `{dry_run, before, after, freed_measured, results}`; each result
+`clean ID --yes --json` returns `{dry_run, before, after, freed_measured, memory_freed, results}`; each result
 has `ok`, `bytes`, `paths`, `skipped` and `errors`.
 
 ## Extending
@@ -152,6 +170,7 @@ w.add(mut out, "my-cache", "safe", "My app cache", ["$caches/com.example.app"], 
 
 The last value is the app that must not be running (`""` for none). `clear` empties the folder,
 `rm` removes each path and lets the list open it, `manual` and `keep` are only listed.
+Kinds of leftover programs are in `src/memory.blood`.
 
 Other rules: `src/versions.blood` (old versions), `src/personal.blood` (logs, sessions, your own
 files), `src/leftovers.blood` (project folders). Try one with `mac-clean clean <id>` (dry run).
@@ -162,6 +181,7 @@ files), `src/leftovers.blood` (project folders). Try one with `mac-clean clean <
 python3 tests/test_old_claude.py    # the old-claude-versions rule
 python3 tests/test_rules.py         # old versions, logs, sessions, scratch, running apps
 python3 tests/test_leftovers.py     # project leftovers: what is offered, every reason to keep
+python3 tests/test_memory.py        # programs left running, with small programs of its own
 python3 tests/test_picker.py        # the list, through a real pseudo-terminal
 python3 tests/test_safe_delete.py   # identity check, keep list, failure reports (throwaway homes)
 ```

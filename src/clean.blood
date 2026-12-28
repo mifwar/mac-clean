@@ -154,11 +154,10 @@ pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: b
             if problem.is_empty() { removed += it.per_path[i] } else { errors.push("${short_path(p, home)}: $problem") }
             continue
         }
-        let single: Vec<str> = [p.clone()]
-        let had = measure_paths(single.view_of()).physical
+        let had = measure_freeable([p.clone()]).physical
         let problem = remove_checked(p, it.ids[i], is_clear)
         // Count only what is really gone: measure again whenever something may be left.
-        let left = if problem.is_empty() && !is_clear { 0 } else { measure_paths(single.view_of()).physical }
+        let left = if problem.is_empty() && !is_clear { 0 } else { measure_freeable([p.clone()]).physical }
         if had > left { removed += had - left }
         if !problem.is_empty() { errors.push("${short_path(p, home)}: $problem") }
     }

@@ -264,7 +264,7 @@ priv fn scan_tree(l: Leftover, now: i64) -> Leftover needs { Sys } {
     out
 }
 
-priv fn freeable(slots: Vec<i32>) -> i64 needs { Sys } {
+pub fn freeable(slots: Vec<i32>) -> i64 needs { Sys } {
     if slots.len() == 0 { return 0 }
     Sys.tree_freeable(slots.slice(0, slots.len()), slots.len().to_i32())
 }

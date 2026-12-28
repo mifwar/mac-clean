@@ -1,0 +1,297 @@
+namespace mac_clean
+
+/// The interactive list behind plain `mac-clean`: tick, confirm, delete.
+const UP: i32 = 1000
+const DOWN: i32 = 1001
+const RIGHT: i32 = 1002
+const LEFT: i32 = 1003
+const PAGE_UP: i32 = 1004
+const PAGE_DOWN: i32 = 1005
+const RESIZED: i32 = 1006
+const CLOSED: i32 = 1007
+const KEY_A: i32 = 97
+const KEY_BIG_Y: i32 = 89
+const KEY_H: i32 = 104
+const KEY_J: i32 = 106
+const KEY_K: i32 = 107
+const KEY_L: i32 = 108
+const KEY_Q: i32 = 113
+const KEY_SPACE: i32 = 32
+const KEY_Y: i32 = 121
+
+/// `ticks` has one entry per folder when the item can be opened, otherwise a single one.
+priv struct Choice { item: ScanItem, ticks: Vec<bool>, open: bool }
+
+/// `part` is -1 for the item itself.
+@derive(Copy)
+priv struct Row { choice: u64, part: i64 }
+
+priv fn can_open(it: ScanItem) -> bool { it.per_path.len() > 1 }
+
+priv fn Choice.ticked(c: Choice) -> u64 {
+    let n = 0u64
+    for i in 0..c.ticks.len() { if c.ticks[i] { n += 1 } }
+    n
+}
+
+priv fn Choice.bytes(c: Choice) -> i64 {
+    let n = c.ticked()
+    if n == 0 { return 0 }
+    if n == c.ticks.len() { return c.item.bytes }
+    let sum = 0i64
+    for i in 0..c.ticks.len() { if c.ticks[i] { sum += c.item.per_path[i] } }
+    sum
+}
+
+priv fn Choice.set(mut c: Choice, on: bool) {
+    if !c.item.blocked.is_empty() { return }
+    for i in 0..c.ticks.len() { c.ticks[i] = on }
+}
+
+priv fn rows_of(all: Vec<Choice>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..all.len() {
+        out.push(Row { choice: i, part: -1 })
+        if all[i].open { for k in 0..all[i].ticks.len() { out.push(Row { choice: i, part: k.to_i64() }) } }
+    }
+    out
+}
+
+/// Names come from the disk, so control characters must not reach the terminal.
+priv fn plain(s: str) -> str {
+    let bad = false
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { bad = true } }
+    if !bad { return s.clone() }
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(if s.byte(i) < 32 || s.byte(i) == 127 { '?' } else { s.byte(i) }) }
+    std.text.from_utf8(out) ?? "?"
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out = " $out" }
+    out
+}
+
+priv fn tier_title(t: str) -> str {
+    if t == "safe" { return "Safe: comes back by itself" }
+    if t == "rebuildable" { return "Rebuildable: costs a download or a build" }
+    "Yours: look before you tick"
+}
+
+priv fn style(color: bool, code: str, s: str) -> str { if color { "\x1b[${code}m$s\x1b[0m" } else { s.clone() } }
+
+/// The list as lines, and which line the cursor is on.
+priv fn draw_list(all: Vec<Choice>, rows: Vec<Row>, at: u64, home: str, color: bool) -> (Vec<str>, u64) {
+    let lines: Vec<str> = []
+    let cursor = 0u64
+    let tier = ""
+    for r in 0..rows.len() {
+        let c = all[rows[r].choice].clone()
+        if rows[r].part < 0 && c.item.tier != tier {
+            tier = c.item.tier.clone()
+            if lines.len() > 0 { lines.push("") }
+            lines.push("  ${style(color, "1", tier_title(tier))}")
+        }
+        if r == at { cursor = lines.len() }
+        let mark = if r == at { style(color, "36", ">") } else { " " }
+        if rows[r].part >= 0 {
+            let k = rows[r].part.to_u64()
+            let box = if c.ticks[k] { "[x]" } else { "[ ]" }
+            lines.push(" $mark     $box ${pad_left(fmt_bytes(c.item.per_path[k]), 7)}  ${plain(short_path(c.item.paths[k], home))}")
+            continue
+        }
+        let n = c.ticked()
+        let box = if !c.item.blocked.is_empty() { " - " } else if n == 0 { "[ ]" } else if n == c.ticks.len() { "[x]" } else { "[~]" }
+        let fold = if !can_open(c.item) { " " } else if c.open { "v" } else { "+" }
+        let more = if !c.item.blocked.is_empty() {
+            "  ${style(color, "33", c.item.blocked)}"
+        } else if can_open(c.item) {
+            "  ${style(color, "2", "$n of ${c.ticks.len()}")}"
+        } else {
+            ""
+        }
+        lines.push(" $mark $fold $box ${pad_left(fmt_bytes(c.item.bytes), 7)}  ${plain(c.item.title)}$more")
+    }
+    (lines, cursor)
+}
+
+priv fn total(all: Vec<Choice>) -> (i64, u64) {
+    let bytes = 0i64
+    let places = 0u64
+    for i in 0..all.len() {
+        bytes += all[i].bytes()
+        places += all[i].ticked()
+    }
+    (bytes, places)
+}
+
+priv fn show(lines: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = "\x1b[H"
+    for i in 0..lines.len() {
+        if i > 0 { out = "$out\r\n" }
+        out = "$out${lines[i]}\x1b[K"
+    }
+    std.sys.Stdio.write_out("$out\x1b[J")?
+}
+
+/// Runs the list until the user confirms (true) or leaves (false).
+priv fn choose(mut all: Vec<Choice>, home: str, color: bool, dry_run: bool) -> bool needs { std.sys.Stdio, Sys } fails { std.sys.IoError } {
+    let at = 0u64
+    let top = 0u64
+    loop {
+        let rows = rows_of(all)
+        if at >= rows.len() { at = rows.len() - 1 }
+        let (lines, cursor) = draw_list(all, rows, at, home, color)
+        let height = Sys.term_rows().to_u64()
+        let room = if height > 6 { height - 5 } else { 1 }
+        if cursor < top { top = if cursor > 0 { cursor - 1 } else { 0 } }
+        if cursor >= top + room { top = cursor + 1 - room }
+        if top + room > lines.len() { top = if lines.len() > room { lines.len() - room } else { 0 } }
+        if at == 0 { top = 0 }
+        let (bytes, places) = total(all)
+        let screen: Vec<str> = ["  ${style(color, "1", "mac-clean")}  ${fmt_gib(get_disk_info().free)} free", ""]
+        for i in top..lines.len() { if i < top + room { screen.push(lines[i].clone()) } }
+        screen.push("")
+        screen.push("  ${style(color, "1", "${fmt_bytes(bytes)} ticked")}   space tick · → open · a all · enter ${if dry_run { "preview" } else { "delete" }} · q quit")
+        show(screen)?
+
+        let key = Sys.read_key()
+        let row = rows[at]
+        let c = row.choice
+        if key == KEY_Q || key == 27 || key == 3 || key == CLOSED { return false }
+        if key == UP || key == KEY_K { if at > 0 { at -= 1 } }
+        if key == DOWN || key == KEY_J { at += 1 }
+        if key == PAGE_UP { at = if at > room { at - room } else { 0 } }
+        if key == PAGE_DOWN { at += room }
+        if key == RIGHT || key == KEY_L { if can_open(all[c].item) { all[c].open = true } }
+        if key == LEFT || key == KEY_H {
+            all[c].open = false
+            if row.part >= 0 { at -= (row.part + 1).to_u64() }
+        }
+        if key == KEY_SPACE {
+            if row.part >= 0 {
+                let k = row.part.to_u64()
+                if all[c].item.blocked.is_empty() { all[c].ticks[k] = !all[c].ticks[k] }
+            } else {
+                let on = all[c].ticked() < all[c].ticks.len()
+                all[c].set(on)
+            }
+        }
+        // "All" stays within the group under the cursor, so it can't tick the user's own files by surprise.
+        if key == KEY_A {
+            let tier = all[c].item.tier.clone()
+            let on = false
+            for i in 0..all.len() { if all[i].item.tier == tier && all[i].item.blocked.is_empty() && all[i].ticked() < all[i].ticks.len() { on = true } }
+            for i in 0..all.len() { if all[i].item.tier == tier { all[i].set(on) } }
+        }
+        if (key == 13 || key == 10) && places > 0 {
+            if dry_run || confirm(all, bytes, color)? { return true }
+        }
+    }
+}
+
+priv fn confirm(all: Vec<Choice>, bytes: i64, color: bool) -> bool needs { std.sys.Stdio, Sys } fails { std.sys.IoError } {
+    Sys.term_drain()
+    loop {
+        let height = Sys.term_rows().to_u64()
+        let lines: Vec<str> = ["", "  ${style(color, "1", "Delete ${fmt_bytes(bytes)} for good?")} It doesn't go to the Trash.", ""]
+        let hidden = 0u64
+        for i in 0..all.len() {
+            let n = all[i].ticked()
+            if n == 0 { continue }
+            if lines.len() + 4 > height {
+                hidden += 1
+                continue
+            }
+            let part = if n < all[i].ticks.len() { "  ($n of ${all[i].ticks.len()})" } else { "" }
+            lines.push("  ${pad_left(fmt_bytes(all[i].bytes()), 7)}  ${plain(all[i].item.title)}$part")
+        }
+        if hidden > 0 { lines.push("           and $hidden more") }
+        lines.push("")
+        lines.push("  ${style(color, "1", "y")} delete · any other key goes back")
+        show(lines)?
+        let key = Sys.read_key()
+        if key == RESIZED { continue }
+        return key == KEY_Y || key == KEY_BIG_Y
+    }
+}
+
+/// Scans again and keeps only what was ticked, is still offered, and is still the same folder.
+/// Time passed while the list was open: a server may have started, a file may have changed.
+priv fn still_offered(all: Vec<Choice>, home: str, keep: KeepList) -> (Vec<ScanItem>, u64) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
+    let ids: Vec<str> = []
+    for i in 0..all.len() { if all[i].ticked() > 0 { ids.push(all[i].item.id.clone()) } }
+    let now = evaluate_rules(home, ids.view_of(), keep, true)
+    let out: Vec<ScanItem> = []
+    let lost = 0u64
+    for i in 0..all.len() {
+        let c = all[i].clone()
+        if c.ticked() == 0 { continue }
+        let wanted: Map<str, FileId> = Map.new()
+        for k in 0..c.item.paths.len() {
+            if c.ticks.len() == 1 || c.ticks[k] { wanted.insert(c.item.paths[k].clone(), c.item.ids[k]) }
+        }
+        let found = 0u64
+        for n in 0..now.len() {
+            if now[n].id != c.item.id { continue }
+            let it = now[n].clone()
+            it.paths = []
+            it.ids = []
+            it.per_path = []
+            for k in 0..now[n].paths.len() {
+                let .Some(id) = wanted.get_cloned(now[n].paths[k]) else { continue }
+                if id.dev != now[n].ids[k].dev || id.ino != now[n].ids[k].ino { continue }
+                found += 1
+                it.paths.push(now[n].paths[k].clone())
+                it.ids.push(id)
+                if now[n].per_path.len() > 0 { it.per_path.push(now[n].per_path[k]) }
+            }
+            if it.paths.len() < now[n].paths.len() && it.per_path.len() > 0 {
+                it.bytes = 0
+                for k in 0..it.per_path.len() { it.bytes += it.per_path[k] }
+            }
+            if it.paths.len() > 0 { out.push(move it) }
+        }
+        lost += wanted.len() - found
+    }
+    (out, lost)
+}
+
+pub fn cmd_pick(home: str, dry_run: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
+    let color = (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let keep = load_keep_list(home)
+    if !keep.error.is_empty() { return refuse_keep_list(keep) }
+    Sys.progress_start(c"Looking for things you can delete")
+    let found = evaluate_rules(home, [], keep, true)
+    Sys.progress_stop()
+    let all: Vec<Choice> = []
+    for i in 0..found.len() {
+        let it = found[i].clone()
+        if it.bytes < 1048576 { continue }
+        let n = if can_open(it) { it.per_path.len() } else { 1 }
+        let on = it.tier == "safe" && it.blocked.is_empty()
+        all.push(Choice { item: move it, ticks: std.Vec.filled(n, on), open: false })
+    }
+    if all.len() == 0 {
+        std.sys.Stdio.write_out("Nothing worth deleting.\n")?
+        return 0
+    }
+    if Sys.term_open() != 0 { return 2 }
+    let go = choose(mut all, home, color, dry_run) catch {
+        std.sys.IoError { .. } => false
+    }
+    Sys.term_close()
+    if !go {
+        std.sys.Stdio.write_out("Nothing was deleted.\n")?
+        return 0
+    }
+    let again = load_keep_list(home)
+    if !again.error.is_empty() { return refuse_keep_list(again) }
+    Sys.progress_start(c"Checking again")
+    let (items, lost) = still_offered(all, home, again)
+    Sys.progress_stop()
+    let code = run_clean(home, items, dry_run, false)?
+    if lost > 0 { std.sys.Stdio.write_out("$lost ${if lost == 1 { "place was" } else { "places were" }} left alone: changed or in use since the list was made.\n")? }
+    code
+}

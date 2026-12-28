@@ -18,6 +18,7 @@ Package {
             "mc_realpath",
             "mc_readlink",
             "mc_tcc_probe",
+            "mc_is_real_home",
             "mc_file_id",
             "mc_glob_match",
             "mc_remove_tree",
@@ -25,9 +26,17 @@ Package {
             "mc_tree_scan",
             "mc_tree_freeable",
             "mc_busy_paths",
+            "mc_is_terminal",
+            "mc_term_open",
+            "mc_term_close",
+            "mc_term_rows",
+            "mc_term_drain",
+            "mc_read_key",
+            "mc_progress_start",
+            "mc_progress_stop",
         ]
         macos: Link {
-            c_sources: ["src/sysinfo.c", "src/tree.c"]
+            c_sources: ["src/sysinfo.c", "src/tree.c", "src/term.c"]
             c_flags: ["-O2"]
         }
     }

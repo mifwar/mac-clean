@@ -21,9 +21,6 @@ priv struct Leftover {
 
 priv struct Hunt { found: Vec<Leftover>, dirs: Vec<str> }
 
-/// Folders shared with another device, and whether each could be understood.
-priv struct Shared { path: str, ignores: Vec<str> }
-
 priv fn is_leftover_name(n: str) -> bool {
     let all: Vec<str> = ["node_modules", ".next", ".turbo", ".expo", ".astro", ".svelte-kit", ".nuxt",
         "dist", "build", "target", ".build", ".gradle", "venv", ".venv"]
@@ -77,20 +74,37 @@ priv fn git_top(dir: str, home: str) -> str needs { Sys } {
     ""
 }
 
+/// Which rule a found folder belongs to.
+priv fn rule_of(name: str) -> str {
+    if name == ".next" { return "stale-next" }
+    if name == "lode/tmp" { return "lode-tmp" }
+    if name == "worktree" { return "worktrees" }
+    "project-leftovers"
+}
+
+priv fn found_at(path: str, name: str) -> Leftover {
+    Leftover { path: path.clone(), name: name.clone(), top: "", slot: -1, bytes: 0, allocated: 0, files: 0, why: "" }
+}
+
 /// Lists one folder: leftovers in it, and the folders still to look in.
-priv fn look_in(dir: str) -> Hunt needs { std.sys.Fs, Sys } {
+priv fn look_in(dir: str, t3: str) -> Hunt needs { std.sys.Fs, Sys } {
     let h = Hunt { found: [], dirs: [] }
     let entries = std.sys.Fs.list(dir) catch {
         std.sys.IoError { .. } => { return h }
     }
+    let base = path_basename(dir)
+    let holds_worktrees = path_dirname(dir) == t3 || (base == "worktrees" && path_basename(path_dirname(dir)) == ".claude")
     let names: Set<str> = Set.new()
     for i in 0..entries.len() { let _ = names.insert(entries[i].name.clone()) }
     for i in 0..entries.len() {
         let .Some(e) = entries.get_view(i) else { continue }
         if e.kind != .Dir || e.name == ".git" { continue }
         let child = "$dir/${e.name}"
-        if is_leftover_name(e.name) && can_be_rebuilt(dir, e.name, names) {
-            h.found.push(Leftover { path: child, name: e.name.clone(), top: "", slot: -1, bytes: 0, allocated: 0, files: 0, why: "" })
+        if holds_worktrees && e.name != "node_modules" && !e.name.starts_with(".") { h.found.push(found_at(child, "worktree")) }
+        if base == "lode" && e.name == "tmp" {
+            h.found.push(found_at(child, "lode/tmp"))
+        } else if is_leftover_name(e.name) && can_be_rebuilt(dir, e.name, names) {
+            h.found.push(found_at(child, e.name))
         } else if e.name != "node_modules" {
             h.dirs.push(child)
         }
@@ -99,12 +113,12 @@ priv fn look_in(dir: str) -> Hunt needs { std.sys.Fs, Sys } {
 }
 
 /// One level at a time, all folders of a level in parallel.
-priv fn hunt(roots: Vec<str>) -> Vec<Leftover> needs { std.sys.Fs, std.tasks.Tasks, Sys } {
+priv fn hunt(roots: Vec<str>, t3: str) -> Vec<Leftover> needs { std.sys.Fs, std.tasks.Tasks, Sys } {
     let found: Vec<Leftover> = []
     let level = roots.clone()
     for _ in 0..MAX_DEPTH {
         if level.len() == 0 { break }
-        let hunts = std.tasks.par_map(level.view_of(), { d => look_in(d) })
+        let hunts = std.tasks.par_map(level.view_of(), { d => look_in(d, t3) })
         let next: Vec<str> = []
         for i in 0..hunts.len() {
             for j in 0..hunts[i].found.len() { found.push(hunts[i].found[j].clone()) }
@@ -152,89 +166,6 @@ priv fn git_allows(top: str, paths: Vec<str>) -> Vec<bool> needs { std.sys.Proce
     out
 }
 
-priv fn attribute(tag: str, name: str) -> str {
-    let mark = " $name=\""
-    let at = tag.find(mark) catch { NotFound { .. } => { return "" } }
-    let rest: str = "${tag[at + mark.len()..tag.len()]}"
-    let end = rest.find("\"") catch { NotFound { .. } => { return "" } }
-    let raw: str = "${rest[0..end]}"
-    raw.replace("&#34;", "\"").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
-        .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-}
-
-/// Folder names a .stignore surely ignores at any depth. Stops at the first line it can't judge,
-/// because a later `!` or `#include` could change the answer.
-priv fn plain_ignores(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let lines = text.lines()
-    for i in 0..lines.len() {
-        let l = lines[i].trim().clone()
-        if l.is_empty() || l.starts_with("//") { continue }
-        if l.starts_with("!") || l.starts_with("#") { return out }
-        while l.starts_with("(?d)") || l.starts_with("(?i)") { l = "${l[4..l.len()]}" }
-        if l.starts_with("**/") { l = "${l[3..l.len()]}" }
-        if !l.contains("/") { out.push(l) }
-    }
-    out
-}
-
-/// None when Syncthing is set up but its settings can't be read.
-priv fn shared_folders(home: str) -> Option<Vec<Shared>> needs { std.sys.Fs, Sys } {
-    let out: Vec<Shared> = []
-    let file = "$home/Library/Application Support/Syncthing/config.xml"
-    if !lstat_path(file).exists { return .Some(out) }
-    let text = std.sys.Fs.read_text(file) catch {
-        std.sys.IoError { .. } => { return .None }
-        std.Malformed { .. } => { return .None }
-    }
-    let parts = text.split("<folder ")
-    for i in 1..parts.len() {
-        let body = parts[i].split("</folder>")[0].clone()
-        // Every folder lists this Mac too, so one device means it isn't shared.
-        if body.count("<device ") < 2 { continue }
-        let path = attribute(" ${body.split(">")[0]}", "path")
-        if path == "~" || path.starts_with("~/") { path = "$home${path[1..path.len()]}" }
-        while path.len() > 1 && path.ends_with("/") { path = "${path[0..path.len() - 1]}" }
-        if !path.starts_with("/") { return .None }
-        let ignores: Vec<str> = std.sys.Fs.read_text("$path/.stignore").lines() catch {
-            std.sys.IoError { .. } => []
-            std.Malformed { .. } => []
-        }
-        out.push(Shared { path: realpath_str(path), ignores: plain_ignores(std.text.join(ignores, "\n")) })
-    }
-    .Some(out)
-}
-
-priv fn spreads(shared: Vec<Shared>, path: str) -> bool needs { Sys } {
-    for i in 0..shared.len() {
-        let root = "${shared[i].path}/"
-        if !path.starts_with(root) { continue }
-        let parts = "${path[root.len()..path.len()]}".split("/")
-        let ignored = false
-        for k in 0..parts.len() { if shared[i].ignores.contains(parts[k]) { ignored = true } }
-        if !ignored { return true }
-    }
-    false
-}
-
-/// Working folders and programs of running processes; None when they can't be listed.
-priv fn busy_paths() -> Option<Vec<str>> needs { Sys } {
-    let cap: u64 = 1048576
-    let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
-    let n = Sys.busy_paths(mut buf.slice_mut(0, cap), cap.to_i32())
-    if n <= 0 || n.to_u64() > cap { return .None }
-    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) catch {
-        std.Malformed { .. } => { return .None }
-    }
-    .Some(text.lines())
-}
-
-priv fn is_busy(busy: Vec<str>, top: str) -> bool {
-    let inside = "$top/"
-    for i in 0..busy.len() { if busy[i] == top || busy[i].starts_with(inside) { return true } }
-    false
-}
-
 priv fn scan_tree(l: Leftover, now: i64) -> Leftover needs { Sys } {
     let out = l.clone()
     let facts: Vec<i64> = std.Vec.filled(5, 0i64)
@@ -269,21 +200,21 @@ pub fn freeable(slots: Vec<i32>) -> i64 needs { Sys } {
     Sys.tree_freeable(slots.slice(0, slots.len()), slots.len().to_i32())
 }
 
-priv fn reasons(all: Vec<Leftover>, next: bool) -> str {
+priv fn reasons(all: Vec<Leftover>, id: str) -> str {
     let order: Vec<str> = ["used this week", "in use", "not ignored by git", "without a lockfile", "holding release files",
         "holding a git repository", "synced to another Mac", "on your keep list", "unreadable"]
     let out: Vec<str> = []
     for i in 0..order.len() {
         let n = 0u64
-        for k in 0..all.len() { if (all[k].name == ".next") == next && all[k].why == order[i] { n += 1 } }
+        for k in 0..all.len() { if rule_of(all[k].name) == id && all[k].why == order[i] { n += 1 } }
         if n > 0 { out.push("$n ${order[i]}") }
     }
     if out.len() == 0 { "" } else { " Kept: ${std.text.join(out, ", ")}." }
 }
 
-priv fn to_rule(all: Vec<Leftover>, next: bool) -> Option<CandidateRule> needs { Sys } {
+priv fn to_rule(all: Vec<Leftover>, id: str, tier: str, title: str, note: str) -> Option<CandidateRule> needs { Sys } {
     let some: Vec<Leftover> = []
-    for i in 0..all.len() { if (all[i].name == ".next") == next && all[i].why.is_empty() { some.push(all[i].clone()) } }
+    for i in 0..all.len() { if rule_of(all[i].name) == id && all[i].why.is_empty() { some.push(all[i].clone()) } }
     if some.len() == 0 { return .None }
     some.sort_by { a, b =>
         if a.bytes > b.bytes { return .Less }
@@ -291,55 +222,58 @@ priv fn to_rule(all: Vec<Leftover>, next: bool) -> Option<CandidateRule> needs {
         .Equal
     }
     let paths: Vec<str> = []
-    let per: Vec<i64> = []
     let slots: Vec<i32> = []
     let m = MeasureSummary { physical: 0, allocated: 0, files: 0, per_physical: [] }
     for i in 0..some.len() {
         paths.push(some[i].path.clone())
-        per.push(some[i].bytes)
+        m.per_physical.push(some[i].bytes)
         slots.push(some[i].slot)
         m.allocated += some[i].allocated
         m.files += some[i].files
     }
     m.physical = freeable(slots)
-    m.per_physical = move per
     .Some(CandidateRule {
-        id: if next { "stale-next" } else { "project-leftovers" },
-        tier: "rebuildable",
-        title: if next { "Next.js build output unused for 7 days (.next)" } else { "Project build output and dependencies unused for 7 days" },
-        paths: move paths,
-        action: "rm",
-        note: "Ignored by git; the project's own install or build recreates them.${reasons(all, next)}",
-        blocked: "",
-        cmd: [],
-        force: true,
-        measured: .Some(m),
+        id: id.clone(), tier: tier.clone(), title: title.clone(), paths: move paths, action: "rm",
+        note: "$note${reasons(all, id)}", blocked: "", measured: .Some(m),
     })
 }
 
-/// The `project-leftovers` and `stale-next` rules, from one scan.
-pub fn rule_leftovers(home: str, now: i64, keep: KeepList, want_next: bool, want_rest: bool) -> Vec<CandidateRule> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
-    let real = realpath_str(home)
+/// Everything found by walking the project folders once.
+pub fn add_projects(w: World, keep: KeepList, deletable_only: bool, mut out: Vec<CandidateRule>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
+    let ids: Vec<str> = ["project-leftovers", "stale-next", "lode-tmp", "worktrees"]
+    let any = false
+    for i in 0..ids.len() { if w.wants(ids[i]) { any = true } }
+    if !any { return }
+    let real = realpath_str(w.home)
+    let t3 = "$real/.t3/worktrees"
+    let seen = hunt(["$real/code", t3.clone()], t3)
     let found: Vec<Leftover> = []
-    let seen = hunt(["$real/code", "$real/.t3/worktrees"])
-    for i in 0..seen.len() { if if seen[i].name == ".next" { want_next } else { want_rest } { found.push(seen[i].clone()) } }
+    let worktrees: Vec<str> = []
+    for i in 0..seen.len() {
+        if seen[i].name == "worktree" {
+            worktrees.push(seen[i].path.clone())
+        } else if w.wants(rule_of(seen[i].name)) {
+            found.push(seen[i].clone())
+        }
+    }
+    if !deletable_only {
+        w.add(mut out, "worktrees", "call", "Agent worktrees", worktrees, "manual", "Check git status and PRs first; archive T3 threads to let T3 remove them.", "")
+    }
 
-    let busy = busy_paths()
-    let shared = shared_folders(real)
     let tops: Map<str, Vec<str>> = Map.new()
     for i in 0..found.len() {
         let dir = path_dirname(found[i].path)
         let top = git_top(dir, real)
         found[i].top = top.clone()
-        found[i].why = if keep.touches(found[i].path, home) {
+        found[i].why = if keep.touches(found[i].path, w.home) {
             "on your keep list"
         } else if top.is_empty() {
             "not ignored by git"
         } else if found[i].name == "node_modules" && !has_lockfile(dir, top) {
             "without a lockfile"
-        } else if busy.is_none() || is_busy(busy ?? [], top) {
+        } else if w.in_use(top) {
             "in use"
-        } else if shared.is_none() || spreads(shared ?? [], found[i].path) {
+        } else if w.spreads(found[i].path) {
             "synced to another Mac"
         } else {
             ""
@@ -362,21 +296,10 @@ pub fn rule_leftovers(home: str, now: i64, keep: KeepList, want_next: bool, want
         if found[i].why.is_empty() && !allowed.contains(found[i].path) { found[i].why = "not ignored by git" }
     }
 
+    let now = w.now
     let done = std.tasks.par_map(found.view_of(), { l => if l.why.is_empty() { scan_tree(l, now) } else { l.clone() } })
-    let out: Vec<CandidateRule> = []
-    if want_next { if to_rule(done, true) is .Some(r) { out.push(move r) } }
-    if want_rest { if to_rule(done, false) is .Some(r) { out.push(move r) } }
-    out
-}
-
-test "syncthing ignores and shared paths" {
-    let t = "// note\n(?d)**/node_modules\n.git\nsub/dir\n/rooted\n!keep\nbuild\n"
-    assert plain_ignores(t) == ["node_modules", ".git"]
-    provide { Sys } {
-        let s: Vec<Shared> = [Shared { path: "/a/b", ignores: ["node_modules"] }]
-        assert !spreads(s, "/a/b/x/node_modules")
-        assert spreads(s, "/a/b/x/dist")
-        assert !spreads(s, "/a/bc/dist")
-    }
-    assert attribute(" id=\"x\" path=\"/a &amp; b\"", "path") == "/a & b"
+    let rebuilt = "Ignored by git; the project's own install or build recreates them."
+    if to_rule(done, "project-leftovers", "rebuildable", "Project build output and dependencies unused for 7 days", rebuilt) is .Some(r) { out.push(move r) }
+    if to_rule(done, "stale-next", "rebuildable", "Next.js build output unused for 7 days (.next)", rebuilt) is .Some(r) { out.push(move r) }
+    if to_rule(done, "lode-tmp", "call", "lode/tmp folders unused for 7 days", "May hold notes, scripts or reports worth keeping.") is .Some(r) { out.push(move r) }
 }

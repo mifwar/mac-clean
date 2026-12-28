@@ -1,0 +1,236 @@
+namespace mac_clean
+
+/// Rules that keep the version in use and offer the older ones.
+priv fn add_unique(mut list: Vec<str>, p: str) {
+    for i in 0..list.len() {
+        let .Some(existing) = list.get_view(i) else { continue }
+        if existing == p { return }
+    }
+    list.push(p.clone())
+}
+
+priv fn claude_active_version(home: str) -> (Option<SemVer>, str, str) needs { Sys } {
+    let link = "$home/.local/bin/claude"
+    let st = lstat_path(link)
+    if !st.exists || st.kind != 3 { return (.None, "", "") }
+    let .Some(raw_target) = readlink_str(link) else { return (.None, "", "") }
+    let target = if raw_target.starts_with("/") {
+        raw_target
+    } else {
+        std.path.normalize("${path_dirname(link)}/$raw_target")
+    }
+    let real_link = realpath_str(link)
+    let base = path_basename(target)
+    if parse_semver(base) is .Some(v) {
+        return (.Some(v), base, real_link)
+    }
+    // Check .../bundles/<ver>@<hash>/...
+    let needle = "/bundles/"
+    let idx = target.find(needle) catch { NotFound { .. } => { return (.None, "", "") } }
+    let start = idx + needle.len()
+    let rest: str = "${target[start..target.len()]}"
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == '@' || b == '/' { break }
+        end += 1
+    }
+    let ver_s: str = "${rest[0..end]}"
+    if parse_semver(ver_s) is .Some(v) {
+        return (.Some(v), ver_s, real_link)
+    }
+    (.None, "", "")
+}
+
+priv fn is_active_claude_path(path: str, active_real: str) -> bool needs { Sys } {
+    if active_real.is_empty() { return false }
+    let rp = realpath_str(path)
+    if active_real == rp { return true }
+    active_real.starts_with("$rp/")
+}
+
+priv fn rule_old_claude(home: str) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
+    let (opt_ver, active_str, active_real) = claude_active_version(home)
+    let .Some(active_t) = opt_ver else { return .None }
+
+    let vdir = "$home/.local/share/claude/versions"
+    let vreal = realpath_str(vdir)
+    let bundles = "$vdir/bundles"
+    let paths: Vec<str> = []
+
+    let entries = std.sys.Fs.list(vdir) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    for i in 0..entries.len() {
+        let .Some(e) = entries.get_view(i) else { continue }
+        let n = e.name
+        let p = "$vdir/$n"
+        let st = lstat_path(p)
+        if !st.exists { continue }
+
+        if n == "bundles" && st.kind == 2 {
+            let bentries = std.sys.Fs.list(p) catch {
+                std.sys.IoError { .. } => { continue }
+            }
+            for j in 0..bentries.len() {
+                let .Some(be) = bentries.get_view(j) else { continue }
+                let bp = "$p/${be.name}"
+                let bst = lstat_path(bp)
+                if !bst.exists || bst.kind != 2 { continue }
+                if parse_semver(be.name) is .Some(bv) {
+                    if semver_lt(bv, active_t) && !is_active_claude_path(bp, active_real) {
+                        add_unique(mut paths, bp)
+                    }
+                }
+            }
+            continue
+        }
+
+        let .Some(nv) = parse_semver(n) else { continue }
+        if !semver_lt(nv, active_t) || is_active_claude_path(p, active_real) { continue }
+
+        if st.kind == 3 {
+            add_unique(mut paths, p)
+            let target = realpath_str(p)
+            let prefix = "$vreal/bundles/"
+            if target.starts_with(prefix) {
+                let rest: str = "${target[prefix.len()..target.len()]}"
+                let slash: u64 = 0
+                while slash < rest.len() && rest.byte(slash) != '/' { slash += 1 }
+                let bname: str = "${rest[0..slash]}"
+                if parse_semver(bname) is .Some(bv) {
+                    let bdir = "$bundles/$bname"
+                    if semver_lt(bv, active_t) && !is_active_claude_path(bdir, active_real) {
+                        add_unique(mut paths, bdir)
+                    }
+                }
+            }
+        } else if st.kind == 1 || st.kind == 2 {
+            add_unique(mut paths, p)
+        }
+    }
+
+    if paths.len() == 0 { return .None }
+    .Some(CandidateRule {
+        id: "old-claude-versions",
+        tier: "rebuildable",
+        title: "Old Claude Code builds (active: $active_str; only strictly older versions)",
+        paths: move paths,
+        action: "rm",
+        note: "Only builds older than the active version; active symlink/bundle and newer versions untouched.",
+        blocked: "",
+    })
+}
+
+priv fn rule_old_codex(home: str) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
+    let base = "$home/.codex/packages/app-server-daemon/releases"
+    let cur = "$home/.codex/packages/app-server-daemon/current"
+    let cur_st = lstat_path(cur)
+    let active = if cur_st.exists { path_basename(realpath_str(cur)) } else { "" }
+    let entries = std.sys.Fs.list(base) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    let paths: Vec<str> = []
+    for i in 0..entries.len() {
+        let .Some(e) = entries.get_view(i) else { continue }
+        let p = "$base/${e.name}"
+        let st = lstat_path(p)
+        if e.name != "current" && e.name != active && st.exists && st.kind == 2 {
+            paths.push(p)
+        }
+    }
+    if paths.len() == 0 { return .None }
+    .Some(CandidateRule {
+        id: "old-codex-releases",
+        tier: "rebuildable",
+        title: "Old Codex app-server daemon releases (current: $active)",
+        paths: move paths,
+        action: "rm",
+        note: "Startup follows `current`; updater re-fetches if needed.",
+        blocked: "",
+    })
+}
+
+priv fn older_versions(names: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0..names.len() { if parse_semver(names[i]).is_some() { found.push(names[i].clone()) } }
+    let out: Vec<str> = []
+    for i in 0..found.len() {
+        let .Some(v) = parse_semver(found[i]) else { continue }
+        for k in 0..found.len() {
+            let .Some(other) = parse_semver(found[k]) else { continue }
+            if semver_lt(v, other) {
+                out.push(found[i].clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// ~/.t3/tools/<tool>/<version>: all but the newest of each tool, unless one is running.
+priv fn old_t3_tools(w: World) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let out: Vec<str> = []
+    let base = "${w.home}/.t3/tools"
+    let tools = folders_in(base)
+    for i in 0..tools.len() {
+        let old = older_versions(folders_in("$base/${tools[i]}"))
+        for k in 0..old.len() {
+            let p = "$base/${tools[i]}/${old[k]}"
+            if !w.in_use(realpath_str(p)) { out.push(p) }
+        }
+    }
+    out
+}
+
+/// Every toolchain rustup's settings don't name as the default or as a folder's override.
+priv fn unused_rust_toolchains(w: World) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let settings = std.sys.Fs.read_text("${w.home}/.rustup/settings.toml") catch {
+        std.sys.IoError { .. } => { return [] }
+        std.Malformed { .. } => { return [] }
+    }
+    if !settings.contains("default_toolchain") { return [] }
+    let out: Vec<str> = []
+    let base = "${w.home}/.rustup/toolchains"
+    let names = folders_in(base)
+    for i in 0..names.len() {
+        let p = "$base/${names[i]}"
+        if !settings.contains("\"${names[i]}\"") && !w.in_use(realpath_str(p)) { out.push(p) }
+    }
+    out
+}
+
+/// ~/Library/pnpm/store/v<N>: all but the highest.
+priv fn old_pnpm_stores(home: str) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let base = "$home/Library/pnpm/store"
+    let names = folders_in(base)
+    let numbers: Vec<u64> = []
+    let newest = 0u64
+    for i in 0..names.len() {
+        let n = if names[i].starts_with("v") { std.num.parse_u64("${names[i][1..names[i].len()]}") ?? 0 } else { 0 }
+        numbers.push(n)
+        if n > newest { newest = n }
+    }
+    let out: Vec<str> = []
+    for i in 0..names.len() { if numbers[i] > 0 && numbers[i] < newest { out.push("$base/${names[i]}") } }
+    out
+}
+
+pub fn add_old_versions(w: World, mut out: Vec<CandidateRule>) needs { std.sys.Fs, Sys } {
+    if w.wants("old-claude-versions") { if rule_old_claude(w.home) is .Some(r) { out.push(move r) } }
+    if w.wants("old-codex-releases") { if rule_old_codex(w.home) is .Some(r) { out.push(move r) } }
+    if w.wants("t3-tools-old") {
+        w.add(mut out, "t3-tools-old", "safe", "Old versions of T3 tools", old_t3_tools(w), "rm", "T3 downloads the version it needs.", "")
+    }
+    if w.wants("rust-toolchains-old") {
+        w.add(mut out, "rust-toolchains-old", "rebuildable", "Rust toolchains that are neither default nor an override", unused_rust_toolchains(w), "rm", "A project that pins one downloads it again.", "")
+    }
+    if w.wants("pnpm-store-old") {
+        w.add(mut out, "pnpm-store-old", "rebuildable", "Package stores of older pnpm versions", old_pnpm_stores(w.home), "rm", "Installed projects keep working; a project on the old pnpm downloads again.", "")
+    }
+}
+
+test "older_versions keeps the newest and ignores other names" {
+    assert older_versions(["0.21.36", "0.22.0", "mac-arm64", "0.3.1"]) == ["0.21.36", "0.3.1"]
+    assert older_versions(["1.0.0"]).len() == 0
+}

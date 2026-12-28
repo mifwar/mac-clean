@@ -1,0 +1,146 @@
+namespace mac_clean
+
+const DAY: i64 = 86400
+
+/// Logs rotate to names like `x.ndjson.3`, `x.log.1` or `x.old`.
+priv fn is_rotated(name: str) -> bool {
+    if name.ends_with(".old") { return true }
+    let parts = name.split(".")
+    if parts.len() < 3 { return false }
+    let last = parts[parts.len() - 1]
+    for i in 0..last.len() { if last.byte(i) < '0' || last.byte(i) > '9' { return false } }
+    !last.is_empty() && (name.contains(".log.") || name.contains(".ndjson."))
+}
+
+priv fn old_t3_logs(w: World) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let base = "${w.home}/.t3/userdata/logs"
+    let cutoff = w.now - 3 * DAY
+    let out: Vec<str> = []
+    let top = old_files_in(base, cutoff)
+    for i in 0..top.len() { if is_rotated(top[i]) { out.push("$base/${top[i]}") } }
+    let provider = old_files_in("$base/provider", cutoff)
+    for i in 0..provider.len() { out.push("$base/provider/${provider[i]}") }
+    out
+}
+
+/// Threads' scratch folders in which nothing at all changed for 7 days and nothing runs.
+priv fn old_t3_scratch(w: World) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let base = "${w.home}/.t3/scratch"
+    let names = folders_in(base)
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let p = "$base/${names[i]}"
+        if !w.in_use(realpath_str(p)) && !w.spreads(realpath_str(p)) && !changed_since(p, w.now - 7 * DAY) { out.push(p) }
+    }
+    out
+}
+
+/// True when anything in the folder changed after `cutoff`, or when that can't be told.
+priv fn changed_since(path: str, cutoff: i64) -> bool needs { Sys } {
+    let facts: Vec<i64> = std.Vec.filled(5, 0i64)
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => { return true }
+        }
+        if Sys.tree_scan(cpath, mut facts.slice_mut(0, 5), cutoff, 0) < 0 { return true }
+    }
+    facts[2] > cutoff || facts[3] != 0
+}
+
+priv fn old_downloads(w: World) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let base = "${w.home}/Downloads"
+    let ends: Vec<str> = [".dmg", ".pkg", ".iso", ".zip", ".apk", ".msi", ".exe", ".tar.gz", ".tgz", ".xip"]
+    let names = old_files_in(base, w.now - 10 * DAY)
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        for k in 0..ends.len() {
+            if names[i].ends_with(ends[k]) && !w.spreads(realpath_str("$base/${names[i]}")) {
+                out.push("$base/${names[i]}")
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn old_codex_sessions(w: World) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let out: Vec<str> = []
+    let base = "${w.home}/.codex/sessions"
+    let years = folders_in(base)
+    for y in 0..years.len() {
+        let months = folders_in("$base/${years[y]}")
+        for m in 0..months.len() {
+            let days = folders_in("$base/${years[y]}/${months[m]}")
+            for d in 0..days.len() {
+                let dir = "$base/${years[y]}/${months[m]}/${days[d]}"
+                let files = old_files_in(dir, w.now - 30 * DAY)
+                for f in 0..files.len() { if !w.spreads(realpath_str("$dir/${files[f]}")) { out.push("$dir/${files[f]}") } }
+            }
+        }
+    }
+    out
+}
+
+/// Each old transcript with the folders that belong to the same session.
+priv fn old_claude_transcripts(w: World) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let out: Vec<str> = []
+    let base = "${realpath_str(w.home)}/.claude/projects"
+    let projects = folders_in(base)
+    for p in 0..projects.len() {
+        let dir = "$base/${projects[p]}"
+        let files = old_files_in(dir, w.now - 14 * DAY)
+        for f in 0..files.len() {
+            if !files[f].ends_with(".jsonl") || w.spreads("$dir/${files[f]}") { continue }
+            let session: str = "${files[f][0..files[f].len() - 6]}"
+            // "memory" is never a session, but a wrong name here would delete the user's notes.
+            if session.len() < 32 { continue }
+            out.push("$dir/${files[f]}")
+            out.push("$dir/$session")
+            out.push("${w.home}/.claude/file-history/$session")
+        }
+    }
+    out
+}
+
+priv fn inside(base: str, end: str) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let out: Vec<str> = []
+    let names = folders_in(base)
+    for i in 0..names.len() { if names[i].ends_with(end) { out.push("$base/${names[i]}") } }
+    out
+}
+
+/// Logs, the user's own files, and things listed only so nobody proposes them again.
+pub fn add_personal(w: World, mut out: Vec<CandidateRule>) needs { std.sys.Fs, Sys } {
+    let h = w.home
+    let support = "$h/Library/Application Support"
+    if w.wants("t3-logs-old") { w.add(mut out, "t3-logs-old", "safe", "T3 logs older than 3 days", old_t3_logs(w), "rm", "Diagnostic logs; T3 doesn't read them.", "") }
+
+    if w.wants("t3-scratch-old") { w.add(mut out, "t3-scratch-old", "call", "T3 thread scratch folders unused for 7 days", old_t3_scratch(w), "rm", "May hold work that exists nowhere else.", "") }
+    if w.wants("downloads-old") { w.add(mut out, "downloads-old", "call", "Downloads: installers/archives older than 10 days", old_downloads(w), "rm", "Check the names before deleting.", "") }
+    if w.wants("codex-sessions-old") { w.add(mut out, "codex-sessions-old", "call", "Codex sessions older than 30 days", old_codex_sessions(w), "rm", "They can't be resumed afterwards.", "") }
+    if w.wants("claude-transcripts-old") { w.add(mut out, "claude-transcripts-old", "call", "Claude Code sessions older than 14 days", old_claude_transcripts(w), "rm", "They can't be resumed afterwards. Memory folders are untouched.", "") }
+    if w.wants("android-ndk") { w.add(mut out, "android-ndk", "call", "Android NDK versions", inside("$h/Library/Android/sdk/ndk", ""), "rm", "Native Android builds download it again.", "") }
+    if w.wants("android-avd") { w.add(mut out, "android-avd", "call", "Android emulators", inside("$h/.android/avd", ".avd"), "rm", "Apps and data in them are lost.", "qemu") }
+    w.add(mut out, "trash", "call", "Trash (~/.Trash)", ["$h/.Trash"], "clear", "Can't be undone.", "")
+    if w.wants("simulator-devices") { w.add(mut out, "simulator-devices", "call", "iOS simulator devices", inside("$h/Library/Developer/CoreSimulator/Devices", ""), "manual", "Use `xcrun simctl delete <UUID>`.", "") }
+    w.add(mut out, "container-data", "call", "Apple container data", ["$support/com.apple.container"], "manual", "Use the container CLI.", "")
+
+    let kept = "Kept on purpose."
+    w.add(mut out, "steam", "keep", "Steam", ["$support/Steam"], "keep", kept, "")
+    w.add(mut out, "hermes", "keep", "Hermes gateway", ["$h/.hermes"], "keep", kept, "")
+    w.add(mut out, "ardia-cache", "keep", "Ardia browser cache", ["$h/Library/Caches/com.ardia.browser"], "keep", kept, "")
+    w.add(mut out, "codex-runtimes", "keep", "Codex runtimes (its config points here)", ["$h/.cache/codex-runtimes", "$h/.codex/.tmp"], "keep", kept, "")
+    w.add(mut out, "huggingface", "keep", "Hugging Face cache", ["$h/.cache/huggingface"], "keep", kept, "")
+    w.add(mut out, "nvim-state", "keep", "nvim state (may hold unsaved edits)", ["$h/.local/state/nvim"], "keep", kept, "")
+    w.add(mut out, "t3-providers", "keep", "T3 provider bundles", ["$h/.t3/userdata/providers"], "keep", kept, "")
+    w.add(mut out, "whatsapp-media", "keep", "WhatsApp media", ["$h/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Message/Media"], "keep", "Never delete it here; use wa-stash.", "")
+}
+
+test "rotated log names" {
+    assert is_rotated("desktop.trace.ndjson.1")
+    assert is_rotated("server.log.12")
+    assert is_rotated("server.log.old")
+    assert !is_rotated("desktop.trace.ndjson")
+    assert !is_rotated("server.log")
+    assert !is_rotated("state.2")
+}

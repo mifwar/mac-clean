@@ -12,7 +12,6 @@ pub struct ScanItem {
     pub action: str
     pub note: str
     pub blocked: str
-    pub cmd: Vec<str>
     /// Size of each path when the rule offers separate folders, otherwise empty.
     pub per_path: Vec<i64>
 }
@@ -25,277 +24,59 @@ pub struct CandidateRule {
     pub action: str
     pub note: str
     pub blocked: str
-    pub cmd: Vec<str>
-    pub force: bool
     /// Set by rules that already know their sizes, one per path.
     pub measured: Option<MeasureSummary> = .None
 }
 
-priv fn want_id(id: str, filter_ids: [str]) -> bool {
-    if filter_ids.len() == 0 { return true }
-    for i in 0..filter_ids.len() {
-        if filter_ids[i] == id { return true }
-    }
+/// What every rule needs to know about this Mac. `ids` limits the run to some rules; empty means all.
+pub struct World {
+    pub home: str
+    pub now: i64
+    /// Working folders and programs of running processes, None when they can't be listed.
+    pub busy: Option<Vec<str>>
+    /// Syncthing folders shared with other devices, None when its settings can't be read.
+    pub shared: Option<Vec<Shared>>
+    pub ids: Vec<str>
+}
+
+pub fn World.wants(w: World, id: str) -> bool { w.ids.len() == 0 || w.ids.contains(id) }
+
+/// True when a process works in `path` or runs from it, or when that can't be known.
+pub fn World.in_use(w: World, path: str) -> bool {
+    let .Some(busy) = w.busy else { return true }
+    let inside = "$path/"
+    for i in 0..busy.len() { if busy[i] == path || busy[i].starts_with(inside) { return true } }
     false
 }
 
-priv fn add_unique(mut list: Vec<str>, p: str) {
-    for i in 0..list.len() {
-        let .Some(existing) = list.get_view(i) else { continue }
-        if existing == p { return }
-    }
-    list.push(p.clone())
-}
-
-priv fn is_codex_running(names: Set<str>) -> bool {
-    let items = names.items_view()
-    for i in 0..items.len() {
-        if items[i] == "codex" || items[i].starts_with("codex-") { return true }
-    }
-    false
-}
-
-priv fn claude_active_version(home: str) -> (Option<SemVer>, str, str) needs { Sys } {
-    let link = "$home/.local/bin/claude"
-    let st = lstat_path(link)
-    if !st.exists || st.kind != 3 { return (.None, "", "") }
-    let .Some(raw_target) = readlink_str(link) else { return (.None, "", "") }
-    let target = if raw_target.starts_with("/") {
-        raw_target
-    } else {
-        std.path.normalize("${path_dirname(link)}/$raw_target")
-    }
-    let real_link = realpath_str(link)
-    let base = path_basename(target)
-    if parse_semver(base) is .Some(v) {
-        return (.Some(v), base, real_link)
-    }
-    // Check .../bundles/<ver>@<hash>/...
-    let needle = "/bundles/"
-    let idx = target.find(needle) catch { NotFound { .. } => { return (.None, "", "") } }
-    let start = idx + needle.len()
-    let rest: str = "${target[start..target.len()]}"
-    let end: u64 = 0
-    while end < rest.len() {
-        let b = rest.byte(end)
-        if b == '@' || b == '/' { break }
-        end += 1
-    }
-    let ver_s: str = "${rest[0..end]}"
-    if parse_semver(ver_s) is .Some(v) {
-        return (.Some(v), ver_s, real_link)
-    }
-    (.None, "", "")
-}
-
-priv fn is_active_claude_path(path: str, active_real: str) -> bool needs { Sys } {
-    if active_real.is_empty() { return false }
-    let rp = realpath_str(path)
-    if active_real == rp { return true }
-    active_real.starts_with("$rp/")
-}
-
-priv fn rule_old_claude(home: str) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
-    let (opt_ver, active_str, active_real) = claude_active_version(home)
-    let .Some(active_t) = opt_ver else { return .None }
-
-    let vdir = "$home/.local/share/claude/versions"
-    let vreal = realpath_str(vdir)
-    let bundles = "$vdir/bundles"
-    let paths: Vec<str> = []
-
-    let entries = std.sys.Fs.list(vdir) catch {
-        std.sys.IoError { .. } => { return .None }
-    }
-    for i in 0..entries.len() {
-        let .Some(e) = entries.get_view(i) else { continue }
-        let n = e.name
-        let p = "$vdir/$n"
-        let st = lstat_path(p)
-        if !st.exists { continue }
-
-        if n == "bundles" && st.kind == 2 {
-            let bentries = std.sys.Fs.list(p) catch {
-                std.sys.IoError { .. } => { continue }
-            }
-            for j in 0..bentries.len() {
-                let .Some(be) = bentries.get_view(j) else { continue }
-                let bp = "$p/${be.name}"
-                let bst = lstat_path(bp)
-                if !bst.exists || bst.kind != 2 { continue }
-                if parse_semver(be.name) is .Some(bv) {
-                    if semver_lt(bv, active_t) && !is_active_claude_path(bp, active_real) {
-                        add_unique(mut paths, bp)
-                    }
-                }
-            }
-            continue
-        }
-
-        let .Some(nv) = parse_semver(n) else { continue }
-        if !semver_lt(nv, active_t) || is_active_claude_path(p, active_real) { continue }
-
-        if st.kind == 3 {
-            add_unique(mut paths, p)
-            let target = realpath_str(p)
-            let prefix = "$vreal/bundles/"
-            if target.starts_with(prefix) {
-                let rest: str = "${target[prefix.len()..target.len()]}"
-                let slash: u64 = 0
-                while slash < rest.len() && rest.byte(slash) != '/' { slash += 1 }
-                let bname: str = "${rest[0..slash]}"
-                if parse_semver(bname) is .Some(bv) {
-                    let bdir = "$bundles/$bname"
-                    if semver_lt(bv, active_t) && !is_active_claude_path(bdir, active_real) {
-                        add_unique(mut paths, bdir)
-                    }
-                }
-            }
-        } else if st.kind == 1 || st.kind == 2 {
-            add_unique(mut paths, p)
+/// Why an app's files can't go now, or "". Knows apps ("Slack.app", "T3 Code (Nightly).app") and
+/// command-line programs ("codex", "codex-..."). An empty name is always free.
+pub fn World.blocked_by(w: World, app: str) -> str {
+    if app.is_empty() { return "" }
+    let .Some(busy) = w.busy else { return "can't tell whether $app is running" }
+    for i in 0..busy.len() {
+        let base = path_basename(busy[i])
+        if busy[i].contains("/$app.app/") || busy[i].contains("/$app (") || base == app || base.starts_with("$app-") {
+            return "$app is running - quit it first"
         }
     }
-
-    if paths.len() == 0 { return .None }
-    .Some(CandidateRule {
-        id: "old-claude-versions",
-        tier: "rebuildable",
-        title: "Old Claude Code builds (active: $active_str; only strictly older versions)",
-        paths: move paths,
-        action: "rm",
-        note: "Only builds older than the active version; active symlink/bundle and newer versions untouched.",
-        blocked: "",
-        cmd: [],
-        force: false,
-    })
+    ""
 }
 
-priv fn rule_old_codex(home: str) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
-    let base = "$home/.codex/packages/app-server-daemon/releases"
-    let cur = "$home/.codex/packages/app-server-daemon/current"
-    let cur_st = lstat_path(cur)
-    let active = if cur_st.exists { path_basename(realpath_str(cur)) } else { "" }
-    let entries = std.sys.Fs.list(base) catch {
-        std.sys.IoError { .. } => { return .None }
-    }
-    let paths: Vec<str> = []
-    for i in 0..entries.len() {
-        let .Some(e) = entries.get_view(i) else { continue }
-        let p = "$base/${e.name}"
-        let st = lstat_path(p)
-        if e.name != "current" && e.name != active && st.exists && st.kind == 2 {
-            paths.push(p)
-        }
-    }
-    if paths.len() == 0 { return .None }
-    .Some(CandidateRule {
-        id: "old-codex-releases",
-        tier: "rebuildable",
-        title: "Old Codex app-server daemon releases (current: $active)",
-        paths: move paths,
-        action: "rm",
-        note: "Startup follows `current`; updater re-fetches if needed.",
-        blocked: "",
-        cmd: [],
-        force: false,
-    })
+pub fn World.spreads(w: World, path: str) -> bool needs { Sys } {
+    let .Some(shared) = w.shared else { return true }
+    spreads(shared, path)
 }
 
-priv fn rule_t3_scratch(home: str, now: i64) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
-    let base = "$home/.t3/scratch"
-    let cutoff = now - 7 * 86400
-    let cwd = realpath_str(get_cwd_str())
-    let entries = std.sys.Fs.list(base) catch {
-        std.sys.IoError { .. } => { return .None }
-    }
-    let paths: Vec<str> = []
-    for i in 0..entries.len() {
-        let .Some(e) = entries.get_view(i) else { continue }
-        let p = "$base/${e.name}"
-        let rp = realpath_str(p)
-        if cwd == rp || cwd.starts_with("$rp/") { continue }
-        let st = lstat_path(p)
-        if st.exists && st.mtime < cutoff && (st.kind == 1 || st.kind == 2) {
-            paths.push(p)
-        }
-    }
-    if paths.len() == 0 { return .None }
-    .Some(CandidateRule {
-        id: "t3-scratch-old",
-        tier: "safe",
-        title: "Old T3 thread scratch dirs (>7 days; current session excluded)",
-        paths: move paths,
-        action: "rm",
-        note: "Scratch working dirs of old T3 threads.",
-        blocked: "",
-        cmd: [],
-        force: false,
-    })
-}
-
-priv fn rule_downloads_old(home: str, now: i64) -> Option<CandidateRule> needs { std.sys.Fs, Sys } {
-    let base = "$home/Downloads"
-    let cutoff = now - 10 * 86400
-    let entries = std.sys.Fs.list(base) catch {
-        std.sys.IoError { .. } => { return .None }
-    }
-    let paths: Vec<str> = []
-    for i in 0..entries.len() {
-        let .Some(e) = entries.get_view(i) else { continue }
-        let n = e.name
-        let ok_ext = n.ends_with(".dmg") || n.ends_with(".pkg") || n.ends_with(".iso")
-            || n.ends_with(".zip") || n.ends_with(".apk") || n.ends_with(".tar.gz")
-            || n.ends_with(".tgz") || n.ends_with(".xip")
-        if !ok_ext { continue }
-        let p = "$base/$n"
-        let st = lstat_path(p)
-        if st.exists && st.kind == 1 && st.mtime < cutoff {
-            paths.push(p)
-        }
-    }
-    if paths.len() == 0 { return .None }
-    .Some(CandidateRule {
-        id: "downloads-old",
-        tier: "call",
-        title: "Downloads: installers/archives older than 10 days",
-        paths: move paths,
-        action: "rm",
-        note: "Old downloads; check names before deleting.",
-        blocked: "",
-        cmd: [],
-        force: false,
-    })
-}
-
-priv fn add_if_wanted(
-    mut list: Vec<CandidateRule>,
-    filter_ids: [str],
-    id: str,
-    tier: str,
-    title: str,
-    paths: Vec<str>,
-    action: str,
-    note: str,
-    blocked: str,
-    force: bool,
-) needs { Sys } {
-    if !want_id(id, filter_ids) { return }
-    let existing: Vec<str> = []
-    for i in 0..paths.len() {
-        let .Some(p) = paths.get_view(i) else { continue }
-        if lstat_path(p).exists { existing.push(p.to_owned()) }
-    }
-    if existing.len() == 0 && !force { return }
-    list.push(CandidateRule {
-        id: id.clone(),
-        tier: tier.clone(),
-        title: title.clone(),
-        paths: move existing,
-        action: action.clone(),
-        note: note.clone(),
-        blocked: blocked.clone(),
-        cmd: [],
-        force: force,
+/// Adds a rule for those of `paths` that exist.
+pub fn World.add(w: World, mut out: Vec<CandidateRule>, id: str, tier: str, title: str, paths: Vec<str>, action: str, note: str, app: str) needs { Sys } {
+    if !w.wants(id) { return }
+    let there: Vec<str> = []
+    for i in 0..paths.len() { if lstat_path(paths[i]).exists { there.push(paths[i].clone()) } }
+    if there.len() == 0 { return }
+    out.push(CandidateRule {
+        id: id.clone(), tier: tier.clone(), title: title.clone(), paths: move there,
+        action: action.clone(), note: note.clone(), blocked: w.blocked_by(app),
     })
 }
 
@@ -347,108 +128,12 @@ priv fn apply_keep_list(mut cands: Vec<CandidateRule>, keep: KeepList, home: str
 }
 
 pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList, deletable_only: bool) -> Vec<ScanItem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
-    let now = Sys.now_secs()
-    let procs = running_basenames()
+    let w = World { home: home.clone(), now: Sys.now_secs(), busy: busy_paths(), shared: shared_folders(realpath_str(home)), ids: filter_ids.to_vec() }
     let cands: Vec<CandidateRule> = []
-
-    let spotify_blk = if procs.contains("Spotify") { "Spotify is running - quit it first" } else { "" }
-    let slack_blk = if procs.contains("Slack") { "Slack is running - quit it first" } else { "" }
-    let chrome_blk = if procs.contains("Google Chrome") { "Google Chrome is running - quit it first" } else { "" }
-    let codex_blk = if is_codex_running(procs) { "Codex is running - quit it first" } else { "" }
-
-    // Safe caches
-    add_if_wanted(mut cands, filter_ids, "t3-updater", "safe", "T3 updater download cache",
-        ["$home/Library/Caches/t3code-updater"], "clear", "Downloaded T3 update payloads.", "", false)
-    add_if_wanted(mut cands, filter_ids, "t3-caches-npm", "safe", "T3 npm cache for agent CLIs",
-        ["$home/.t3/caches/npm"], "clear", "T3 re-downloads agent CLI packages when needed.", "", false)
-    add_if_wanted(mut cands, filter_ids, "codex-cache", "safe", "Codex cache",
-        ["$home/.codex/cache"], "clear", "Regenerable cache.", codex_blk, false)
-    add_if_wanted(mut cands, filter_ids, "npm-npx", "safe", "npm npx cache (~/.npm/_npx)",
-        ["$home/.npm/_npx"], "clear", "npx package cache.", "", false)
-    add_if_wanted(mut cands, filter_ids, "npm-cacache", "safe", "npm package cache (~/.npm/_cacache)",
-        ["$home/.npm/_cacache"], "clear", "Content-addressed npm cache.", "", false)
-    add_if_wanted(mut cands, filter_ids, "pnpm-cache", "safe", "pnpm metadata cache",
-        ["$home/Library/Caches/pnpm"], "clear", "Re-downloaded on next install.", "", false)
-    add_if_wanted(mut cands, filter_ids, "uv-cache", "safe", "uv (Python) package cache",
-        ["$home/.cache/uv"], "clear", "Wheels re-downloaded on next uv run.", "", false)
-    add_if_wanted(mut cands, filter_ids, "homebrew-cache", "safe", "Homebrew download cache",
-        ["$home/Library/Caches/Homebrew"], "clear", "Bottles re-downloaded on next install.", "", false)
-    add_if_wanted(mut cands, filter_ids, "pip-cache", "safe", "pip cache",
-        ["$home/Library/Caches/pip"], "clear", "Wheels re-download on next install.", "", false)
-    add_if_wanted(mut cands, filter_ids, "yarn-cache", "safe", "Yarn cache",
-        ["$home/Library/Caches/Yarn"], "clear", "Packages re-download on next install.", "", false)
-    add_if_wanted(mut cands, filter_ids, "bun-cache", "safe", "Bun install cache",
-        ["$home/.bun/install/cache"], "clear", "Packages re-download on next install.", "", false)
-    add_if_wanted(mut cands, filter_ids, "clojure-lsp-cache", "safe", "clojure-lsp analysis cache",
-        ["$home/.cache/clojure-lsp"], "clear", "Rebuilds on next start.", "", false)
-    add_if_wanted(mut cands, filter_ids, "google-updater-cache", "safe", "Google updater crx_cache",
-        ["$home/Library/Application Support/Google/GoogleUpdater/crx_cache"], "clear", "Updater downloads.", "", false)
-    add_if_wanted(mut cands, filter_ids, "spotify-cache", "safe", "Spotify caches",
-        ["$home/Library/Caches/com.spotify.client", "$home/Library/Application Support/Spotify/PersistentCache"],
-        "clear", "Rebuilds on next launch.", spotify_blk, false)
-    add_if_wanted(mut cands, filter_ids, "slack-cache", "safe", "Slack Electron caches",
-        ["$home/Library/Application Support/Slack/Cache", "$home/Library/Application Support/Slack/Code Cache", "$home/Library/Application Support/Slack/GPUCache"],
-        "clear", "Rebuilds on next launch.", slack_blk, false)
-    add_if_wanted(mut cands, filter_ids, "chrome-cache", "safe", "Chrome HTTP cache",
-        ["$home/Library/Caches/Google/Chrome", "$home/Library/Caches/Google/Chrome-headless"],
-        "clear", "Rebuilds on next launch; profiles untouched.", chrome_blk, false)
-    add_if_wanted(mut cands, filter_ids, "raycast-updates", "safe", "Raycast old update downloads",
-        ["$home/Library/Application Support/com.raycast.macos/Updates"], "clear", "Old updater payloads.", "", false)
-    add_if_wanted(mut cands, filter_ids, "wallpaper-aerials", "safe", "macOS wallpaper aerial videos",
-        ["$home/Library/Application Support/com.apple.wallpaper/aerials"], "clear", "Re-downloaded on demand.", "", false)
-    add_if_wanted(mut cands, filter_ids, "whatsapp-sparkle", "safe", "WhatsApp Sparkle updater staging",
-        ["$home/Library/Caches/net.whatsapp.WhatsApp/org.sparkle-project.Sparkle"], "clear", "Updater staging.", "", false)
-    if darwin_cache_dir(home) is .Some(dcache) {
-        add_if_wanted(mut cands, filter_ids, "clang-modulecache", "safe", "Clang module cache",
-            ["$dcache/clang/ModuleCache"], "clear", "Rebuilds on next compile.", "", false)
-    }
-
-    // Rebuildable
-    add_if_wanted(mut cands, filter_ids, "t3-worktree-checkouts", "rebuildable", "T3 cached git checkouts",
-        ["$home/.t3/caches/worktree-checkouts"], "clear", "T3 re-fetches when creating new worktrees.", "", false)
-    add_if_wanted(mut cands, filter_ids, "playwright-cache", "rebuildable", "Playwright browser revisions",
-        ["$home/Library/Caches/ms-playwright"], "clear", "Re-downloaded on next playwright install.", "", false)
-    add_if_wanted(mut cands, filter_ids, "gradle-caches", "rebuildable", "Gradle dependency cache",
-        ["$home/.gradle/caches"], "clear", "Next Android build re-downloads dependencies.", "", false)
-    add_if_wanted(mut cands, filter_ids, "cargo-registry", "rebuildable", "Cargo registry cache",
-        ["$home/.cargo/registry"], "clear", "Next cargo build re-downloads crates.", "", false)
-    add_if_wanted(mut cands, filter_ids, "xcode-deriveddata", "rebuildable", "Xcode DerivedData",
-        ["$home/Library/Developer/Xcode/DerivedData"], "clear", "Xcode rebuilds it.", "", false)
-
-    // Dynamic rules
-    if want_id("t3-scratch-old", filter_ids) {
-        if rule_t3_scratch(home, now) is .Some(r) { cands.push(move r) }
-    }
-    let want_next = want_id("stale-next", filter_ids)
-    let want_rest = want_id("project-leftovers", filter_ids)
-    if want_next || want_rest {
-        let some = rule_leftovers(home, now, keep, want_next, want_rest)
-        for i in 0..some.len() { cands.push(some[i].clone()) }
-    }
-    if want_id("old-claude-versions", filter_ids) {
-        if rule_old_claude(home) is .Some(r) { cands.push(move r) }
-    }
-    if want_id("old-codex-releases", filter_ids) {
-        if rule_old_codex(home) is .Some(r) { cands.push(move r) }
-    }
-    if want_id("downloads-old", filter_ids) {
-        if rule_downloads_old(home, now) is .Some(r) { cands.push(move r) }
-    }
-
-    // Call & Keep
-    add_if_wanted(mut cands, filter_ids, "trash", "call", "Trash (~/.Trash)",
-        ["$home/.Trash"], "clear", "Irreversible when emptied.", "", false)
-    add_if_wanted(mut cands, filter_ids, "container-data", "call", "Apple container data",
-        ["$home/Library/Application Support/com.apple.container"], "manual", "Use container CLI.", "", false)
-    add_if_wanted(mut cands, filter_ids, "steam", "keep", "Steam",
-        ["$home/Library/Application Support/Steam"], "keep", "Kept on purpose.", "", false)
-    add_if_wanted(mut cands, filter_ids, "huggingface", "keep", "Hugging Face cache",
-        ["$home/.cache/huggingface"], "keep", "Kept on purpose.", "", false)
-    add_if_wanted(mut cands, filter_ids, "nvim-state", "keep", "nvim state",
-        ["$home/.local/state/nvim"], "keep", "Kept on purpose.", "", false)
-    add_if_wanted(mut cands, filter_ids, "hermes", "keep", "Hermes gateway",
-        ["$home/.hermes"], "keep", "Kept on purpose.", "", false)
-
+    add_caches(w, mut cands)
+    add_old_versions(w, mut cands)
+    add_personal(w, mut cands)
+    add_projects(w, keep, deletable_only, mut cands)
     if deletable_only { cands.retain { c => c.action == "rm" || c.action == "clear" } }
     apply_keep_list(mut cands, keep, home)
 
@@ -476,12 +161,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList, deletable_on
     for i in 0..n {
         let .Some(c) = cands.get_view(i) else { continue }
         let .Some(m) = summaries.get_view(i) else { continue }
-        if m.physical == 0 && !c.force && c.action != "cmd" { continue }
-        let cs: Vec<str> = []
-        for j in 0..c.cmd.len() {
-            let .Some(arg) = c.cmd.get_cloned(j) else { continue }
-            cs.push(move arg)
-        }
+        if m.physical == 0 && c.tier != "keep" { continue }
         items.push(ScanItem {
             id: c.id.clone(),
             tier: c.tier.clone(),
@@ -494,7 +174,6 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList, deletable_on
             action: c.action.clone(),
             note: c.note.clone(),
             blocked: c.blocked.clone(),
-            cmd: move cs,
             per_path: if c.action == "rm" { m.per_physical.clone() } else { [] },
         })
     }

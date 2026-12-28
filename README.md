@@ -4,15 +4,15 @@ Clone-aware disk cleanup for macOS — a CLI for humans and an agent skill for c
 agents (Claude Code, Codex, opencode, ...).
 
 It scans what is taking space, ranks candidates into tiers, and deletes only what you
-approve. Sizes are **physical bytes** (`F_LOG2PHYS_EXT`), so APFS clones (pnpm store,
-`node_modules`, worktrees) are counted once instead of being double-counted like `du` does.
+approve. Sizes are what deleting really frees, so APFS clones and hard links (pnpm store,
+`node_modules`, worktrees) aren't counted double like `du` does.
 
 ```sh
 git clone https://github.com/mifwar/mac-clean.git ~/code/mac-clean
 ~/code/mac-clean/install.sh          # symlinks ~/.local/bin/mac-clean + the agent skill
 mac-clean                            # pick from a list, confirm, done
 mac-clean status                     # disk, swap, uptime, Full Disk Access probe
-mac-clean scan                       # ranked: safe / rebuildable / call / keep  (~1 min)
+mac-clean scan                       # ranked: safe / rebuildable / call / keep
 mac-clean clean --tier safe --yes    # delete approved safe items (dry-run without --yes)
 ```
 
@@ -39,32 +39,29 @@ is piped or captured, so agents and `--json` see no change. `MAC_CLEAN_PROGRESS=
 
 ## Tiers
 
-- **safe** — pure cache/scratch, regenerates on its own: Electron caches (T3 Code, Slack),
-  Spotify/Chrome/Homebrew/pnpm/npm/uv/pip/yarn/bun/clojure-lsp caches, npm `_npx`,
-  Google updater `crx_cache`, Raycast updates, wallpaper aerials, WhatsApp Sparkle staging,
-  clang module cache, T3 logs >3 days, T3 scratch dirs >7 days, `lode/tmp`, old T3 tool
-  versions, `pnpm store prune` (unreferenced packages only).
+- **safe** — caches that come back on their own: package managers (npm, pnpm, Yarn, Bun, uv, pip,
+  Homebrew, CocoaPods), compilers (Blood, Clang, Go), apps (T3 Code, Slack, Discord, Figma,
+  VS Code, Claude, Codex, Spotify, Chrome), updater downloads, map tiles, T3 logs >3 days and
+  old T3 tool versions.
 - **rebuildable** — costs a redownload or rebuild: project leftovers and `.next` builds unused
-  for 7 days (see below), Gradle/Cargo/
-  Playwright caches, old Claude Code builds, old Codex daemon releases, unused Rust
-  toolchains, Xcode DerivedData, T3 worktree checkouts.
-- **call** — user data / apps / stacks, never auto-deleted via `--tier`: agent worktrees
-  (manual), Codex sessions >30 days, Claude Code transcripts >14 days (paired with their
-  tool-results/subagents folders and file-history), Downloads installers/archives >10 days,
-  Android NDK/AVDs, simulator devices (manual), Apple container data (manual), Trash.
-- **keep** — listed so nobody re-proposes them: Steam (Stardew Valley), Ardia cache, Codex
-  runtimes + `.tmp`, Hugging Face cache, nvim state, T3 provider bundles, Hermes gateway,
-  WhatsApp media (must go through `wa-stash`, never `rm`).
+  for 7 days (see below), Gradle/Cargo/Go modules/Playwright, Xcode DerivedData, old Claude Code
+  and Codex builds, old pnpm stores, Rust toolchains that are neither the default nor an override.
+- **call** — may be your own data; never included in `--tier`: T3 scratch folders and `lode/tmp`
+  unused for 7 days, Claude Code sessions >14 days, Codex sessions >30 days, Downloads
+  installers/archives >10 days, Android NDK and emulators, Trash. Agent worktrees, simulator
+  devices and Apple container data are only listed.
+- **keep** — listed so nobody proposes them again: Steam, Ardia cache, Codex runtimes, Hugging
+  Face cache, nvim state, T3 provider bundles, Hermes, WhatsApp media (use `wa-stash`).
 
-Defaults are tuned for [@mifwar](https://github.com/mifwar)'s Macs; fork and edit the `r_keep`
-rule / rule list to taste.
+Defaults are tuned for [@mifwar](https://github.com/mifwar)'s Macs; fork and edit
+the rules to taste (see Extending).
 
 ## Safety
 
 - `clean` refuses paths outside `$HOME` / `DARWIN_USER_CACHE_DIR`, top-level dirs, protected
   parents, anything containing the current working directory, and symlink escapes.
-- Running-process guards: Spotify / Slack / Chrome caches and Codex cache are `BLOCKED` while
-  the app is running.
+- Caches of a running app or tool are `BLOCKED`. Old versions and scratch folders are left out
+  while a process works in them or runs from them.
 - Right before deleting, `clean` checks that each path is still the same file or folder it
   measured. If it was replaced or turned into a link, it stays and is reported. Links are
   removed, never followed, and other volumes are never touched.
@@ -75,7 +72,6 @@ rule / rule list to taste.
   counted, and `clean` exits with 1.
 - The list scans again after you confirm. Anything that changed or came into use while it was
   open is left alone.
-- `t3-scratch-old` never touches the current session's working directory.
 - `call` and `keep` items are never deleted via `--tier`; they need explicit IDs and the
   user's approval. `manual` items are never auto-deleted.
 - Full Disk Access is respected: `status`/`scan` report which paths are unreadable (WhatsApp
@@ -132,16 +128,14 @@ report before/after `df`.
 
 ```json
 {
-  "host": "eros", "os": "27.0.1", "time": "2026-12-22 13:46",
+  "version": "2.0.0", "host": "eros", "os": "27.0.1",
   "disk": {"free": 10000000000, "total": 245107195904, "used": 235107195904, "percent": 96},
   "swap": {"total": 5368709120, "used": 3300000000, "free": 2000000000},
-  "fda": {"granted": false, "denied": ["~/Library/Mail", "..."]},
   "items": [
-    {"id": "stale-next", "tier": "rebuildable", "title": "Stale Next.js build output (.next)",
-     "bytes": 17207328462, "allocated": 0, "files": 0, "paths": ["..."], "action": "rm",
-     "note": "No dev/build server uses these; ... Active, skipped: ..."}
-  ],
-  "totals": {"safe": 8090531185, "rebuildable": 20000000000, "call": 8748000000, "keep": 8800000000}
+    {"id": "blood-cache", "tier": "safe", "title": "Blood compiler cache",
+     "bytes": 4096000000, "allocated": 4096000000, "files": 1200, "paths": ["..."],
+     "action": "clear", "note": "...", "blocked": ""}
+  ]
 }
 ```
 
@@ -150,27 +144,25 @@ has `ok`, `bytes`, `paths`, `skipped` and `errors`.
 
 ## Extending
 
-Rules are `@rule`-decorated functions in `mac-clean`, e.g.:
+A cache at a fixed place is one line in `src/caches.blood`:
 
-```python
-@rule
-def r_my_cache(want):
-    if not want("my-cache"):
-        return []
-    return [mk("my-cache", "safe", "My app cache", [e("~/Library/Caches/com.example.app")],
-               action="clear", note="Rebuilds on next launch.")]
+```
+w.add(mut out, "my-cache", "safe", "My app cache", ["$caches/com.example.app"], "clear", "Rebuilt when needed.", "My App")
 ```
 
-`action`: `rm` (remove path), `clear` (remove children, keep dir), `cmd` (run `cmd`),
-`manual` (listed only), `keep`. `want(id)` lets `clean <id>` evaluate only that rule.
-Test with `mac-clean scan --tier <tier>` and `mac-clean clean <id>` (dry run).
+The last value is the app that must not be running (`""` for none). `clear` empties the folder,
+`rm` removes each path and lets the list open it, `manual` and `keep` are only listed.
+
+Other rules: `src/versions.blood` (old versions), `src/personal.blood` (logs, sessions, your own
+files), `src/leftovers.blood` (project folders). Try one with `mac-clean clean <id>` (dry run).
 
 ## Tests
 
 ```sh
 python3 tests/test_old_claude.py    # the old-claude-versions rule
-python3 tests/test_leftovers.py    # project leftovers: what is offered, every reason to keep
-python3 tests/test_picker.py       # the list, through a real pseudo-terminal
+python3 tests/test_rules.py         # old versions, logs, sessions, scratch, running apps
+python3 tests/test_leftovers.py     # project leftovers: what is offered, every reason to keep
+python3 tests/test_picker.py        # the list, through a real pseudo-terminal
 python3 tests/test_safe_delete.py   # identity check, keep list, failure reports (throwaway homes)
 ```
 

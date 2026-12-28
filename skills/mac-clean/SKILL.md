@@ -89,6 +89,9 @@ missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system py
 
 ## Commands
 
+`mac-clean` alone opens a list for a person at a terminal; suggest it when the user wants to pick
+themselves. Agents use the commands below.
+
 ```sh
 mac-clean status [--json]
 mac-clean scan [--json] [--tier safe|rebuildable|call|keep] [--no-keep]

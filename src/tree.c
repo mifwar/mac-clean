@@ -50,6 +50,17 @@ static int is_release(const char *n) {
     return strcmp(n, "mapping.txt") == 0 || strcmp(n, ".env") == 0 || strncmp(n, ".env.", 5) == 0;
 }
 
+/* Asked only for clones: the kernel has to read a file's whole block map to answer. */
+static int64_t private_size(int dir, const char *name) {
+    struct attrlist want;
+    memset(&want, 0, sizeof(want));
+    want.bitmapcount = ATTR_BIT_MAP_COUNT;
+    want.forkattr = ATTR_CMNEXT_PRIVATESIZE;
+    struct { uint32_t len; int64_t size; } __attribute__((packed)) got;
+    if (getattrlistat(dir, name, &want, &got, sizeof(got), FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED) != 0) return -1;
+    return got.len == sizeof(got) ? got.size : -1;
+}
+
 static void walk(int fd, Tree *t, int depth, int swift) {
     if (depth > 200) { t->errors++; return; }
     struct attrlist want;
@@ -58,7 +69,7 @@ static void walk(int fd, Tree *t, int depth, int swift) {
     want.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_DEVID |
         ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FILEID;
     want.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE;
-    want.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT;
+    want.forkattr = ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT;
     size_t size = 128 * 1024;
     char *buf = malloc(size);
     if (!buf) { t->errors++; return; }
@@ -76,7 +87,7 @@ static void walk(int fd, Tree *t, int depth, int swift) {
             const char *name = NULL;
             uint32_t error = 0, type = 0, links = 1, clones = 1;
             uint64_t ino = 0, clone = 0;
-            int64_t alloc = 0, own = -1;
+            int64_t alloc = 0;
             dev_t dev = 0;
             struct timespec mod = {0, 0};
 #define TAKE(set, bit, var) if (got.set & (bit)) { memcpy(&(var), p, sizeof(var)); p += sizeof(var); }
@@ -95,7 +106,6 @@ static void walk(int fd, Tree *t, int depth, int swift) {
             TAKE(commonattr, ATTR_CMN_FILEID, ino)
             TAKE(fileattr, ATTR_FILE_LINKCOUNT, links)
             TAKE(fileattr, ATTR_FILE_ALLOCSIZE, alloc)
-            TAKE(forkattr, ATTR_CMNEXT_PRIVATESIZE, own)
             TAKE(forkattr, ATTR_CMNEXT_CLONEID, clone)
             TAKE(forkattr, ATTR_CMNEXT_CLONE_REFCNT, clones)
 #undef TAKE
@@ -123,8 +133,8 @@ static void walk(int fd, Tree *t, int depth, int swift) {
                 t->recs = more;
                 t->cap = cap;
             }
-            if (own < 0 || own > alloc) own = alloc;
-            if (clones <= 1) own = alloc;
+            int64_t own = clones > 1 ? private_size(fd, name) : alloc;
+            if (own < 0 || own > alloc) own = 0;
             t->recs[t->len++] = (Rec){(uint64_t)dev, ino, clone, own, alloc - own, links, clones, 0};
         }
     }

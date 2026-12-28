@@ -30,6 +30,7 @@ shareable extern service Sys {
     fn realpath(path: std.ffi.CStr, @ptr mut buf: [u8], cap: i32) -> i32 = "mc_realpath"
     fn readlink(path: std.ffi.CStr, @ptr mut buf: [u8], cap: i32) -> i32 = "mc_readlink"
     fn tcc_probe(path: std.ffi.CStr) -> i32 = "mc_tcc_probe"
+    fn is_real_home(home: std.ffi.CStr) -> i32 = "mc_is_real_home"
     fn file_id(path: std.ffi.CStr, mut out_dev: u64, mut out_ino: u64) -> i32 = "mc_file_id"
     fn glob_match(pattern: std.ffi.CStr, name: std.ffi.CStr) -> i32 = "mc_glob_match"
     fn remove_tree(path: std.ffi.CStr, dev: u64, ino: u64) -> i32 = "mc_remove_tree"
@@ -37,6 +38,14 @@ shareable extern service Sys {
     fn tree_scan(path: std.ffi.CStr, @ptr mut out: [i64], cutoff: i64, swift: i32) -> i32 = "mc_tree_scan"
     fn tree_freeable(@ptr slots: [i32], n: i32) -> i64 = "mc_tree_freeable"
     fn busy_paths(@ptr mut buf: [u8], cap: i32) -> i32 = "mc_busy_paths"
+    fn is_terminal() -> i32 = "mc_is_terminal"
+    fn term_open() -> i32 = "mc_term_open"
+    fn term_close() = "mc_term_close"
+    fn term_rows() -> i32 = "mc_term_rows"
+    fn term_drain() = "mc_term_drain"
+    fn read_key() -> i32 = "mc_read_key"
+    fn progress_start(text: std.ffi.CStr) = "mc_progress_start"
+    fn progress_stop() = "mc_progress_stop"
 }
 
 @derive(Copy)
@@ -216,7 +225,15 @@ pub fn tcc_denied(home: str) -> Vec<str> needs { Sys } {
     denied
 }
 
-pub fn darwin_cache_dir() -> Option<str> needs { std.sys.Process, Sys } {
+/// The per-user cache folder outside the home folder. None when `home` isn't this user's real
+/// home, so a run with another HOME can never reach the real caches.
+pub fn darwin_cache_dir(home: str) -> Option<str> needs { std.sys.Process, Sys } {
+    provide { std.mem.Arena } {
+        let chome = std.ffi.CStr.from_str(home) catch {
+            std.Malformed { .. } => { return .None }
+        }
+        if Sys.is_real_home(chome) != 1 { return .None }
+    }
     let cmd = std.sys.command("getconf")
     cmd.args.push("DARWIN_USER_CACHE_DIR")
     let res: Option<str> = try {

@@ -234,6 +234,43 @@ pub fn measure_paths(paths: [str]) -> MeasureSummary needs { std.sys.Fs, std.tas
     MeasureSummary { physical: phys, allocated: total_alloc, files: total_files, per_physical: move per }
 }
 
+/// What deleting these paths frees. Folders are read in bulk without opening files; loose files
+/// go through `measure_paths`.
+pub fn measure_freeable(paths: Vec<str>) -> MeasureSummary needs { std.sys.Fs, std.tasks.Tasks, Sys } {
+    let out = MeasureSummary { physical: 0, allocated: 0, files: 0, per_physical: [] }
+    let slots: Vec<i32> = []
+    for i in 0..paths.len() {
+        let slot = -1i32
+        let facts: Vec<i64> = std.Vec.filled(5, 0i64)
+        if lstat_path(paths[i]).kind == 2 {
+            provide { std.mem.Arena } {
+                let cpath = std.ffi.CStr.from_str(paths[i]) catch {
+                    std.Malformed { .. } => {
+                        out.per_physical.push(0)
+                        continue
+                    }
+                }
+                slot = Sys.tree_scan(cpath, mut facts.slice_mut(0, 5), 9223372036854775807, 0)
+            }
+        }
+        if slot >= 0 {
+            slots.push(slot)
+            out.files += facts[0].to_u64()
+            out.allocated += facts[1].to_u64()
+            out.per_physical.push(freeable([slot]))
+        } else {
+            let one: Vec<str> = [paths[i].clone()]
+            let m = measure_paths(one.view_of())
+            out.files += m.files
+            out.allocated += m.allocated
+            out.physical += m.physical
+            out.per_physical.push(m.physical)
+        }
+    }
+    out.physical += freeable(slots)
+    out
+}
+
 test "unique_bytes and per_item_bytes dedupe overlapping extents" {
     let exts: Vec<Extent> = [
         Extent { dev: 1, off: 0, len: 100, item: 0 },

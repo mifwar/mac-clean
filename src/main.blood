@@ -1,5 +1,18 @@
 namespace mac_clean
 
+const HELP: str = "mac-clean                     pick what to delete from a list (needs a terminal)
+mac-clean -n                  same, but only shows what would go
+
+mac-clean scan                list everything it found
+mac-clean clean ID...         preview; add --yes to delete
+mac-clean clean --tier safe   preview all safe items; add --yes to delete
+mac-clean discover [PATH]     show the largest things in a folder (--top N)
+mac-clean status              disk, swap, uptime, Full Disk Access
+
+Options: --json, --tier safe|rebuildable, --no-keep, --version
+Never touched: paths in ~/.config/mac-clean/keep, one per line
+"
+
 pub struct DiscoverRow {
     pub path: str
     pub bytes: i64
@@ -130,7 +143,7 @@ priv fn cmd_discover(base: str, home: str, top_n: u64, as_json: bool) -> u8 need
     0
 }
 
-priv fn refuse_keep_list(keep: KeepList) -> u8 needs { std.sys.Stdio } {
+pub fn refuse_keep_list(keep: KeepList) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("mac-clean: ${keep.error}. Nothing was scanned or deleted.")
     2
 }
@@ -138,7 +151,9 @@ priv fn refuse_keep_list(keep: KeepList) -> u8 needs { std.sys.Stdio } {
 priv fn cmd_scan(home: str, tier_filter: str, no_keep: bool, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
     let keep = load_keep_list(home)
     if !keep.error.is_empty() { return refuse_keep_list(keep) }
-    let all = evaluate_rules(home, [], keep)
+    Sys.progress_start(c"Scanning")
+    let all = evaluate_rules(home, [], keep, false)
+    Sys.progress_stop()
     let items: Vec<ScanItem> = []
     for i in 0..all.len() {
         let .Some(it) = all.get_view(i) else { continue }
@@ -222,7 +237,9 @@ priv fn cmd_clean(
 
     let keep = load_keep_list(home)
     if !keep.error.is_empty() { return refuse_keep_list(keep) }
-    let evaluated = evaluate_rules(home, ids, keep)
+    Sys.progress_start(c"Scanning")
+    let evaluated = evaluate_rules(home, ids, keep, false)
+    Sys.progress_stop()
     let selected: Vec<ScanItem> = []
     for i in 0..evaluated.len() {
         let .Some(it) = evaluated.get_view(i) else { continue }
@@ -231,12 +248,17 @@ priv fn cmd_clean(
         selected.push(it.to_owned())
     }
 
-    let dry_run = !yes
+    run_clean(home, selected, !yes, as_json)?
+}
+
+/// Deletes (or with `dry_run` only lists) the given items and reports what happened.
+pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
     let before = get_disk_info()
-    let cache_root = darwin_cache_dir()
+    let cache_root = darwin_cache_dir(home)
     let results: Vec<CleanResult> = []
     let freed: i64 = 0
     let failed = false
+    if !dry_run { Sys.progress_start(c"Deleting") }
     for i in 0..selected.len() {
         let .Some(it) = selected.get_view(i) else { continue }
         let r = execute_item(it, home, cache_root, dry_run)
@@ -244,6 +266,7 @@ priv fn cmd_clean(
         if !r.ok { failed = true }
         results.push(move r)
     }
+    Sys.progress_stop()
     let after = if dry_run { before } else { get_disk_info() }
 
     if as_json {
@@ -316,8 +339,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     provide { Sys, std.tasks.PoolTasks } {
         let args = std.os.args()
         let home = std.sys.Env.var("HOME") ?? "/Users"
+        let first = args.get_cloned(0) ?? ""
+        if (args.len() == 0 || first == "-n" || first == "--dry-run") && Sys.is_terminal() == 1 { return cmd_pick(home, args.len() > 0)? }
         if args.len() == 0 {
-            std.sys.Stdio.write_out("usage: mac-clean <status|scan|discover|clean> [--json] [--tier T] [--no-keep] [--top N] [--yes]\n")?
+            std.sys.Stdio.write_out(HELP)?
             return 0
         }
         let .Some(sub) = args.get_view(0) else { return 0 }
@@ -326,7 +351,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             return 0
         }
         if sub == "--help" || sub == "-h" {
-            std.sys.Stdio.write_out("usage: mac-clean <status|scan|discover|clean> [--json] [--tier T] [--no-keep] [--top N] [--yes]\n")?
+            std.sys.Stdio.write_out(HELP)?
             return 0
         }
 

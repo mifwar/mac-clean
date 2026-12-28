@@ -346,7 +346,7 @@ priv fn apply_keep_list(mut cands: Vec<CandidateRule>, keep: KeepList, home: str
     cands = move left
 }
 
-pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanItem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
+pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList, deletable_only: bool) -> Vec<ScanItem> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Sys } {
     let now = Sys.now_secs()
     let procs = running_basenames()
     let cands: Vec<CandidateRule> = []
@@ -398,7 +398,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanI
         ["$home/Library/Application Support/com.apple.wallpaper/aerials"], "clear", "Re-downloaded on demand.", "", false)
     add_if_wanted(mut cands, filter_ids, "whatsapp-sparkle", "safe", "WhatsApp Sparkle updater staging",
         ["$home/Library/Caches/net.whatsapp.WhatsApp/org.sparkle-project.Sparkle"], "clear", "Updater staging.", "", false)
-    if darwin_cache_dir() is .Some(dcache) {
+    if darwin_cache_dir(home) is .Some(dcache) {
         add_if_wanted(mut cands, filter_ids, "clang-modulecache", "safe", "Clang module cache",
             ["$dcache/clang/ModuleCache"], "clear", "Rebuilds on next compile.", "", false)
     }
@@ -449,6 +449,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanI
     add_if_wanted(mut cands, filter_ids, "hermes", "keep", "Hermes gateway",
         ["$home/.hermes"], "keep", "Kept on purpose.", "", false)
 
+    if deletable_only { cands.retain { c => c.action == "rm" || c.action == "clear" } }
     apply_keep_list(mut cands, keep, home)
 
     // Remember exactly which files and folders were measured, so clean can refuse replacements.
@@ -468,7 +469,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanI
             return MeasureSummary { physical: 0, allocated: 0, files: 0, per_physical: [] }
         }
         if c.measured is .Some(m) { return m.clone() }
-        measure_paths(c.paths.view_of())
+        measure_freeable(c.paths)
     })
 
     let items: Vec<ScanItem> = []
@@ -494,7 +495,7 @@ pub fn evaluate_rules(home: str, filter_ids: [str], keep: KeepList) -> Vec<ScanI
             note: c.note.clone(),
             blocked: c.blocked.clone(),
             cmd: move cs,
-            per_path: if c.measured.is_some() { m.per_physical.clone() } else { [] },
+            per_path: if c.action == "rm" { m.per_physical.clone() } else { [] },
         })
     }
 

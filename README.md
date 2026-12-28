@@ -10,6 +10,7 @@ approve. Sizes are **physical bytes** (`F_LOG2PHYS_EXT`), so APFS clones (pnpm s
 ```sh
 git clone https://github.com/mifwar/mac-clean.git ~/code/mac-clean
 ~/code/mac-clean/install.sh          # symlinks ~/.local/bin/mac-clean + the agent skill
+mac-clean                            # pick from a list, confirm, done
 mac-clean status                     # disk, swap, uptime, Full Disk Access probe
 mac-clean scan                       # ranked: safe / rebuildable / call / keep  (~1 min)
 mac-clean clean --tier safe --yes    # delete approved safe items (dry-run without --yes)
@@ -21,6 +22,8 @@ Requires [Blood](https://blood-lang.org) (`v0.0.23+`) and `clang` (Xcode CLT) to
 
 | Command | What it does |
 |---|---|
+| `mac-clean` | the list: space ticks, → opens an item, enter then `y` deletes, q quits. Safe items start ticked |
+| `mac-clean -n` | the same list, but only shows what would go |
 | `mac-clean status [--json]` | disk free/total, swap used, uptime, Full Disk Access check |
 | `mac-clean scan [--json] [--tier T] [--no-keep]` | ranked candidates in tiers, with notes and guards |
 | `mac-clean discover [PATH] [--top N] [--json]` | largest children of a directory (clone-aware) |
@@ -70,6 +73,8 @@ rule / rule list to taste.
   deleted. If the file can't be read or has a bad line, `scan` and `clean` stop.
 - If anything can't be deleted, the item is marked `FAIL`, only the space really freed is
   counted, and `clean` exits with 1.
+- The list scans again after you confirm. Anything that changed or came into use while it was
+  open is left alone.
 - `t3-scratch-old` never touches the current session's working directory.
 - `call` and `keep` items are never deleted via `--tier`; they need explicit IDs and the
   user's approval. `manual` items are never auto-deleted.
@@ -100,7 +105,10 @@ among the offered folders.
 
 ## How sizes are measured
 
-`phys.c` walks files and asks the kernel for each file's physical extents
+`scan`, `clean` and the list show what deleting really frees: hard links and clones count only
+when every copy goes. They read folders in bulk (`src/tree.c`) without opening files.
+
+`discover` walks files and asks the kernel for each file's physical extents
 (`fcntl(F_LOG2PHYS_EXT)`), then merges overlapping extents:
 
 - `physical` (the `bytes` field in items) — unique physical bytes; clones, hardlinks and
@@ -162,6 +170,7 @@ Test with `mac-clean scan --tier <tier>` and `mac-clean clean <id>` (dry run).
 ```sh
 python3 tests/test_old_claude.py    # the old-claude-versions rule
 python3 tests/test_leftovers.py    # project leftovers: what is offered, every reason to keep
+python3 tests/test_picker.py       # the list, through a real pseudo-terminal
 python3 tests/test_safe_delete.py   # identity check, keep list, failure reports (throwaway homes)
 ```
 

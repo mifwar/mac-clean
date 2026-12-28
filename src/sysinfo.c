@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <limits.h>
+#include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,6 +169,13 @@ int32_t mc_tcc_probe(const char *path) {
     }
     closedir(d);
     return 1;
+}
+
+/* False when HOME was pointed somewhere else, as the tests do. */
+int32_t mc_is_real_home(const char *home) {
+    struct passwd *pw = getpwuid(getuid());
+    struct stat a, b;
+    return pw && stat(home, &a) == 0 && stat(pw->pw_dir, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
 int32_t mc_file_id(const char *path, uint64_t *out_dev, uint64_t *out_ino) {

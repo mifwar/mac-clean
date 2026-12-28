@@ -4,6 +4,10 @@ namespace mac_clean
 /// takes disk space. A leftover has no parent any more and isn't managed by macOS (launchd).
 /// Many real services look the same, so nothing here is ever ticked beforehand.
 const WORTH_SHOWING: i64 = 52428800
+/// In the label of a program that holds unsaved files; such a program is never forced to quit.
+const UNSAVED: str = ", UNSAVED: "
+
+pub fn has_unsaved(label: str) -> bool { label.contains(UNSAVED) }
 
 pub struct Program {
     pub pid: i64
@@ -99,7 +103,7 @@ priv fn describe(p: Program, unsaved: str, home: str) -> str {
         }
     }
     let folder = if p.folder == "/" || p.folder.is_empty() || p.folder == home { "" } else { " in ${short_path(p.folder, home)}" }
-    let warn = if unsaved.is_empty() { "" } else { ", UNSAVED: ${unsaved.replace("~${path_basename(home)}/", "~/")}" }
+    let warn = if unsaved.is_empty() { "" } else { "$UNSAVED${unsaved.replace("~${path_basename(home)}/", "~/")}" }
     // The warning goes first, because narrow windows cut the end off.
     "$name$warn${if warn.is_empty() { "" } else { "," }}$folder, since ${p.day.replace("  ", " ")} (pid ${p.pid})"
 }
@@ -142,8 +146,9 @@ priv fn tree_of(all: Vec<Program>, root: i64) -> (i64, bool) needs { Sys } {
     (sum, own)
 }
 
-pub fn add_leftover_programs(w: World, keep: KeepList, mut out: Vec<CandidateRule>) needs { std.sys.Fs, std.sys.Process, Sys } {
-    let kinds: Vec<(str, str, str)> = [
+/// Rule id, title and note.
+priv fn leftover_kinds() -> Vec<(str, str, str)> {
+    [
         ("leftover-nvim", "Neovim without a window", "Its editor window is gone. Unsaved changes stay in Neovim's recovery file: nvim -r FILE."),
         ("leftover-build-daemons", "Idle Gradle and Kotlin daemons", "The next build starts them again."),
         ("leftover-language-servers", "Language servers without an editor", "Editors start their own."),
@@ -151,6 +156,10 @@ pub fn add_leftover_programs(w: World, keep: KeepList, mut out: Vec<CandidateRul
         ("leftover-browsers", "Test browsers without a test", "Left by Playwright, Puppeteer or an agent."),
         ("leftover-programs", "Other programs nothing is waiting for", "May run on purpose; check each one."),
     ]
+}
+
+pub fn add_leftover_programs(w: World, keep: KeepList, mut out: Vec<CandidateRule>) needs { std.sys.Fs, std.sys.Process, Sys } {
+    let kinds = leftover_kinds()
     let any = false
     for k in 0..kinds.len() { if w.wants(kinds[k].0) { any = true } }
     if !any { return }
@@ -198,7 +207,7 @@ pub fn add_leftover_programs(w: World, keep: KeepList, mut out: Vec<CandidateRul
 
 /// Ends one leftover. Returns "" on success, otherwise what went wrong.
 pub fn end_program(label: str, id: FileId) -> str needs { Sys } {
-    let force = if label.contains(", UNSAVED: ") { 0 } else { 1 }
+    let force = if has_unsaved(label) { 0 } else { 1 }
     let rc = Sys.end_program(id.dev.to_i64(), id.ino.to_i64(), force)
     if rc == 0 { return "" }
     if rc == 1 { "changed since it was scanned, left running" } else { "didn't quit, still running" }
@@ -229,7 +238,9 @@ pub fn cmd_memory(home: str, top_n: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio
     for i in 0..names.len() {
         if i < top_n { std.sys.Stdio.write_out("  ${fmt_bytes(sums.get_cloned(names[i]) ?? 0)}\t${names[i]}\n")? }
     }
-    let ids: Vec<str> = ["leftover-nvim", "leftover-build-daemons", "leftover-language-servers", "leftover-dev-servers", "leftover-browsers", "leftover-programs"]
+    let kinds = leftover_kinds()
+    let ids: Vec<str> = []
+    for i in 0..kinds.len() { ids.push(kinds[i].0.clone()) }
     let items = evaluate_rules(home, ids.view_of(), keep, true)
     std.sys.Stdio.write_out(if items.len() == 0 { "\nNo leftover programs.\n" } else { "\nLeft running (end them with `mac-clean`, or `mac-clean clean ID --yes`):\n" })?
     for i in 0..items.len() {

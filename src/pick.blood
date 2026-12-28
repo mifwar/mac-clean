@@ -213,7 +213,7 @@ priv fn confirm(all: Vec<Choice>, bytes: i64, memory: i64, color: bool) -> bool 
             let part = if n < all[i].ticks.len() { "  ($n of ${all[i].ticks.len()})" } else { "" }
             lines.push("  ${pad_left(fmt_bytes(all[i].bytes()), 7)}  ${plain(all[i].item.title)}$part")
             for k in 0..all[i].ticks.len() {
-                if all[i].item.action == "end" && all[i].ticks[k] && all[i].item.paths[k].contains(", UNSAVED: ") {
+                if all[i].item.action == "end" && all[i].ticks[k] && has_unsaved(all[i].item.paths[k]) {
                     lines.push("           ${style(color, "33", plain(all[i].item.paths[k]))}")
                 }
             }

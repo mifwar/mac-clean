@@ -249,11 +249,12 @@ priv fn cmd_clean(
         selected.push(it.to_owned())
     }
 
-    run_clean(home, selected, !yes, as_json)?
+    run_clean(home, selected, !yes, as_json, false)?
 }
 
 /// Deletes (or with `dry_run` only lists) the given items and reports what happened.
-pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
+/// `picked`: they were ticked in the list, which already showed their paths, so the preview stays short.
+pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: bool, picked: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
     let before = get_disk_info()
     let cache_root = darwin_cache_dir(home)
     let results: Vec<CleanResult> = []
@@ -315,12 +316,15 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
     }
 
     if dry_run {
-        std.sys.Stdio.write_out("DRY RUN - nothing deleted. Re-run with --yes to execute.\n")?
+        std.sys.Stdio.write_out(if picked { "DRY RUN - nothing deleted. This would go:\n" } else { "DRY RUN - nothing deleted. Re-run with --yes to execute.\n" })?
     }
     for i in 0..results.len() {
         let .Some(r) = results.get_view(i) else { continue }
         if !r.skipped.is_empty() {
             std.sys.Stdio.write_out("  skip  ${r.id}  ${r.skipped}\n")?
+        } else if dry_run && picked {
+            let count = if r.paths.len() > 1 { "  (${r.paths.len()})" } else { "" }
+            std.sys.Stdio.write_out("  ${fmt_bytes(r.would_bytes)}\t${r.title}$count\n")?
         } else if dry_run {
             std.sys.Stdio.write_out("  would ${r.id}  ${fmt_bytes(r.would_bytes)}  (${r.paths.len()} ${if r.action == "end" { "programs" } else { "paths" }})\n")?
             let .Some(it) = selected.get_view(i) else { continue }
@@ -333,6 +337,10 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
             std.sys.Stdio.write_out("  $st  ${r.id}  ${fmt_bytes(r.bytes)}  ${r.title}\n")?
             for j in 0..r.errors.len() { std.sys.Stdio.write_out("        ${r.errors[j]}\n")? }
         }
+    }
+    if dry_run && picked {
+        let memory = if ended > 0 { " + ${fmt_bytes(ended)} memory" } else { "" }
+        std.sys.Stdio.write_out("${fmt_bytes(freed)} in total$memory. To delete, run mac-clean without -n.\n")?
     }
     if !dry_run {
         std.sys.Stdio.write_out("removed ${fmt_bytes(freed)} measured · disk free ${fmt_gib(before.free)} -> ${fmt_gib(after.free)}\n")?

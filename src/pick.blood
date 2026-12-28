@@ -302,7 +302,7 @@ pub fn cmd_pick(home: str, dry_run: bool) -> u8 needs { std.sys.Env, std.sys.Fs,
     Sys.progress_start(c"Checking again")
     let (items, lost) = still_offered(all, home, again)
     Sys.progress_stop()
-    let code = run_clean(home, items, dry_run, false)?
+    let code = run_clean(home, items, dry_run, false, true)?
     if lost > 0 { std.sys.Stdio.write_out("$lost ${if lost == 1 { "place was" } else { "places were" }} left alone: changed or in use since the list was made.\n")? }
     code
 }

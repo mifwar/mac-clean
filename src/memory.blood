@@ -100,7 +100,8 @@ priv fn describe(p: Program, unsaved: str, home: str) -> str {
     }
     let folder = if p.folder == "/" || p.folder.is_empty() || p.folder == home { "" } else { " in ${short_path(p.folder, home)}" }
     let warn = if unsaved.is_empty() { "" } else { ", UNSAVED: ${unsaved.replace("~${path_basename(home)}/", "~/")}" }
-    "$name$folder, since ${p.day.replace("  ", " ")} (pid ${p.pid})$warn"
+    // The warning goes first, because narrow windows cut the end off.
+    "$name$warn${if warn.is_empty() { "" } else { "," }}$folder, since ${p.day.replace("  ", " ")} (pid ${p.pid})"
 }
 
 /// Names of files with unsaved changes in this Neovim, from the recovery files it keeps.

@@ -26,6 +26,11 @@ Package {
             "mc_tree_scan",
             "mc_tree_freeable",
             "mc_busy_paths",
+            "mc_programs",
+            "mc_is_working",
+            "mc_end_program",
+            "mc_unsaved_in",
+            "mc_own_pid",
             "mc_is_terminal",
             "mc_term_open",
             "mc_term_close",
@@ -36,7 +41,7 @@ Package {
             "mc_progress_stop",
         ]
         macos: Link {
-            c_sources: ["src/sysinfo.c", "src/tree.c", "src/term.c"]
+            c_sources: ["src/sysinfo.c", "src/tree.c", "src/term.c", "src/proc.c"]
             c_flags: ["-O2"]
         }
     }

@@ -1,0 +1,255 @@
+namespace mac_clean
+
+/// Programs left running after whatever started them is gone. Their memory fills up swap, which
+/// takes disk space. A leftover has no parent any more and isn't managed by macOS (launchd).
+/// Many real services look the same, so nothing here is ever ticked beforehand.
+const WORTH_SHOWING: i64 = 52428800
+
+pub struct Program {
+    pub pid: i64
+    pub parent: i64
+    pub start: i64
+    pub memory: i64
+    pub day: str
+    pub home: str
+    pub exe: str
+    pub folder: str
+    pub args: str
+}
+
+pub fn Program.name(p: Program) -> str { path_basename(p.exe) }
+
+/// None when they can't be listed.
+pub fn programs() -> Option<Vec<Program>> needs { Sys } {
+    let cap: u64 = 4194304
+    let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let n = Sys.programs(mut buf.slice_mut(0, cap), cap.to_i32())
+    if n <= 0 || n.to_u64() >= cap { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) catch {
+        std.Malformed { .. } => { return .None }
+    }
+    let out: Vec<Program> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let f = lines[i].split("\t")
+        if f.len() != 9 { continue }
+        out.push(Program {
+            pid: std.num.parse_i64(f[0]) ?? 0, parent: std.num.parse_i64(f[1]) ?? 0,
+            start: std.num.parse_i64(f[2]) ?? 0, memory: std.num.parse_i64(f[3]) ?? 0,
+            day: f[4].clone(), home: f[5].clone(), exe: f[6].clone(), folder: f[7].clone(), args: f[8].clone(),
+        })
+    }
+    .Some(out)
+}
+
+/// What macOS started and looks after itself: apps, login items, services.
+priv fn managed() -> Option<Set<i64>> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/launchctl")
+    cmd.args.push("list")
+    let text = try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.sys.Nonzero { .. } => { return .None }
+    }
+    let out: Set<i64> = Set.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let pid = std.num.parse_i64(lines[i].split("\t")[0]) ?? 0
+        if pid > 0 { let _ = out.insert(pid) }
+    }
+    if out.len() == 0 { return .None }
+    .Some(out)
+}
+
+priv fn one_of(s: str, all: Vec<str>) -> bool { all.contains(s) }
+
+priv fn has_part(s: str, parts: Vec<str>) -> bool {
+    for i in 0..parts.len() { if s.contains(parts[i]) { return true } }
+    false
+}
+
+/// Which rule a leftover belongs to; "" when it should not be offered at all.
+priv fn kind_of(p: Program) -> str {
+    let name = p.name()
+    let a = " ${p.args} "
+    if name == "nvim" { return if a.contains(" --embed ") { "leftover-nvim" } else { "" } }
+    if name == "java" { return if has_part(a, ["GradleDaemon", "KotlinCompileDaemon", "GradleWorkerMain"]) { "leftover-build-daemons" } else { "leftover-programs" } }
+    if has_part(name, ["language-server", "language_server", "-lsp"]) || one_of(name, ["gopls", "rust-analyzer", "clangd", "pyright", "tsserver"]) { return "leftover-language-servers" }
+    if has_part(name, ["chrome-headless-shell", "Chrome for Testing"]) || (has_part(name, ["Chrome", "Chromium", "firefox"]) && a.contains(" --headless")) { return "leftover-browsers" }
+    if one_of(name, ["node", "bun", "deno", "esbuild", "workerd"]) {
+        if has_part(a, ["tsserver", "language-server", "language_server", "eslintServer", "--stdio "]) { return "leftover-language-servers" }
+        if name == "esbuild" || name == "workerd" || has_part(a, ["/next/", "next dev", "/vite", "vite ", "webpack", "metro", "expo start", "astro dev", "wrangler", "turbo"]) { return "leftover-dev-servers" }
+    }
+    // These run without a parent on purpose and hold sessions, keys or connections.
+    if one_of(name, ["tmux", "screen", "zellij", "ssh", "sshd", "ssh-agent", "gpg-agent", "mosh-server", "caffeinate", "syncthing"]) { return "" }
+    if a.contains("/.hermes/") || p.exe.contains(".app/") || p.exe.contains(".xpc/") { return "" }
+    let system: Vec<str> = ["/System/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/"]
+    for i in 0..system.len() { if p.exe.starts_with(system[i]) { return "" } }
+    "leftover-programs"
+}
+
+/// Never shows the arguments: they can hold passwords.
+priv fn describe(p: Program, unsaved: str, home: str) -> str {
+    let name = p.name()
+    if one_of(name, ["node", "bun", "deno", "python", "python3", "java", "osascript"]) || name.starts_with("python") {
+        let words = p.args.split(" ")
+        for i in 1..words.len() {
+            if words[i].starts_with("-") || words[i].is_empty() { continue }
+            if words[i].contains("/") { name = "$name ${path_basename(words[i])}" }
+            break
+        }
+    }
+    let folder = if p.folder == "/" || p.folder.is_empty() || p.folder == home { "" } else { " in ${short_path(p.folder, home)}" }
+    let warn = if unsaved.is_empty() { "" } else { ", UNSAVED: ${unsaved.replace("~${path_basename(home)}/", "~/")}" }
+    "$name$folder, since ${p.day.replace("  ", " ")} (pid ${p.pid})$warn"
+}
+
+/// Names of files with unsaved changes in this Neovim, from the recovery files it keeps.
+priv fn unsaved_in(p: Program, home: str) -> str needs { std.sys.Fs, Sys } {
+    let dir = "$home/.local/state/nvim/swap"
+    let files = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => { return "" }
+    }
+    let found: Vec<str> = []
+    let buf: Vec<u8> = std.Vec.filled(1024, 0u8)
+    for i in 0..files.len() {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str("$dir/${files[i].name}") catch {
+                std.Malformed { .. } => { continue }
+            }
+            let n = Sys.unsaved_in(path, p.pid, p.start, mut buf.slice_mut(0, 1024), 1024)
+            if n > 0 { found.push(std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "a file") }
+        }
+    }
+    std.text.join(found, ", ")
+}
+
+/// Memory of a program and everything it started, and whether this very process is among them.
+priv fn tree_of(all: Vec<Program>, root: i64) -> (i64, bool) needs { Sys } {
+    let me = Sys.own_pid()
+    let pids: Vec<i64> = [root]
+    let sum = 0i64
+    let own = false
+    let at = 0u64
+    while at < pids.len() {
+        if pids[at] == me { own = true }
+        for i in 0..all.len() {
+            if all[i].pid == pids[at] { sum += all[i].memory }
+            if all[i].parent == pids[at] && !pids.contains(all[i].pid) { pids.push(all[i].pid) }
+        }
+        at += 1
+    }
+    (sum, own)
+}
+
+pub fn add_leftover_programs(w: World, keep: KeepList, mut out: Vec<CandidateRule>) needs { std.sys.Fs, std.sys.Process, Sys } {
+    let kinds: Vec<(str, str, str)> = [
+        ("leftover-nvim", "Neovim without a window", "Its editor window is gone. Unsaved changes stay in Neovim's recovery file: nvim -r FILE."),
+        ("leftover-build-daemons", "Idle Gradle and Kotlin daemons", "The next build starts them again."),
+        ("leftover-language-servers", "Language servers without an editor", "Editors start their own."),
+        ("leftover-dev-servers", "Dev servers without a terminal", "May still serve a page you use."),
+        ("leftover-browsers", "Test browsers without a test", "Left by Playwright, Puppeteer or an agent."),
+        ("leftover-programs", "Other programs nothing is waiting for", "May run on purpose; check each one."),
+    ]
+    let any = false
+    for k in 0..kinds.len() { if w.wants(kinds[k].0) { any = true } }
+    if !any { return }
+    let .Some(all) = programs() else { return }
+    let .Some(known) = managed() else { return }
+    let real_home = realpath_str(w.home)
+
+    for k in 0..kinds.len() {
+        let id = kinds[k].0.clone()
+        if !w.wants(id) { continue }
+        let found: Vec<(i64, str, FileId)> = []
+        for i in 0..all.len() {
+            let p = all[i].clone()
+            if p.parent != 1 || known.contains(p.pid) || kind_of(p) != id { continue }
+            // Another HOME means another setup, such as a test: leave it alone.
+            if realpath_str(p.home) != real_home { continue }
+            if keep.touches(p.exe, w.home) || (p.folder != "/" && keep.touches(p.folder, w.home)) { continue }
+            let (memory, own) = tree_of(all, p.pid)
+            if own || memory < WORTH_SHOWING { continue }
+            if id == "leftover-build-daemons" && Sys.is_working(p.pid) == 1 { continue }
+            let unsaved = if id == "leftover-nvim" { unsaved_in(p, w.home) } else { "" }
+            found.push((memory, describe(p, unsaved, w.home), FileId { dev: p.pid.to_u64(), ino: p.start.to_u64() }))
+        }
+        if found.len() == 0 { continue }
+        found.sort_by { a, b =>
+            if a.0 > b.0 { return .Less }
+            if a.0 < b.0 { return .Greater }
+            .Equal
+        }
+        let m = MeasureSummary { physical: 0, allocated: 0, files: 0, per_physical: [] }
+        let names: Vec<str> = []
+        let ids: Vec<FileId> = []
+        for i in 0..found.len() {
+            m.physical += found[i].0
+            m.per_physical.push(found[i].0)
+            names.push(found[i].1.clone())
+            ids.push(found[i].2)
+        }
+        out.push(CandidateRule {
+            id: id, tier: "memory", title: kinds[k].1.clone(), paths: move names, action: "end",
+            note: kinds[k].2.clone(), blocked: "", measured: .Some(m), ids: move ids,
+        })
+    }
+}
+
+/// Ends one leftover. Returns "" on success, otherwise what went wrong.
+pub fn end_program(label: str, id: FileId) -> str needs { Sys } {
+    let force = if label.contains(", UNSAVED: ") { 0 } else { 1 }
+    let rc = Sys.end_program(id.dev.to_i64(), id.ino.to_i64(), force)
+    if rc == 0 { return "" }
+    if rc == 1 { "changed since it was scanned, left running" } else { "didn't quit, still running" }
+}
+
+/// `mac-clean memory`: swap, the biggest programs with their helpers, and the leftovers.
+pub fn cmd_memory(home: str, top_n: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
+    let keep = load_keep_list(home)
+    if !keep.error.is_empty() { return refuse_keep_list(keep) }
+    let sw = get_swap_info()
+    std.sys.Stdio.write_out("swap ${fmt_gib(sw.used)} used, ${fmt_gib(sw.total)} on disk\n\nBiggest programs, with their helpers:\n")?
+    let all = programs() ?? []
+    let sums: Map<str, i64> = Map.new()
+    for i in 0..all.len() {
+        // Helpers live inside the app: /Applications/X.app/.../X Helper.app/...
+        let parts = all[i].exe.split(".app/")
+        let name = path_basename(parts[0])
+        sums.insert(name.clone(), (sums.get_cloned(name) ?? 0) + all[i].memory)
+    }
+    let names = sums.keys()
+    names.sort_by { a, b =>
+        let x = sums.get_cloned(a) ?? 0
+        let y = sums.get_cloned(b) ?? 0
+        if x > y { return .Less }
+        if x < y { return .Greater }
+        .Equal
+    }
+    for i in 0..names.len() {
+        if i < top_n { std.sys.Stdio.write_out("  ${fmt_bytes(sums.get_cloned(names[i]) ?? 0)}\t${names[i]}\n")? }
+    }
+    let ids: Vec<str> = ["leftover-nvim", "leftover-build-daemons", "leftover-language-servers", "leftover-dev-servers", "leftover-browsers", "leftover-programs"]
+    let items = evaluate_rules(home, ids.view_of(), keep, true)
+    std.sys.Stdio.write_out(if items.len() == 0 { "\nNo leftover programs.\n" } else { "\nLeft running (end them with `mac-clean`, or `mac-clean clean ID --yes`):\n" })?
+    for i in 0..items.len() {
+        std.sys.Stdio.write_out("  ${items[i].id}: ${items[i].title}. ${items[i].note}\n")?
+        for k in 0..items[i].paths.len() { std.sys.Stdio.write_out("    ${fmt_bytes(items[i].per_path[k])}\t${items[i].paths[k]}\n")? }
+    }
+    0
+}
+
+priv fn kind(exe: str, args: str) -> str {
+    kind_of(Program { pid: 9, parent: 1, start: 0, memory: 0, day: "", home: "", exe: exe.clone(), folder: "/", args: args.clone() })
+}
+
+test "which leftovers are offered" {
+    assert kind("/opt/homebrew/bin/nvim", "nvim --embed") == "leftover-nvim"
+    assert kind("/opt/homebrew/bin/nvim", "nvim notes") == ""
+    assert kind("/x/bin/java", "java -cp x org.gradle.launcher.daemon.bootstrap.GradleDaemon 8") == "leftover-build-daemons"
+    assert kind("/x/bin/node", "node /p/node_modules/typescript/lib/tsserver.js") == "leftover-language-servers"
+    assert kind("/x/bin/node", "node /p/node_modules/next/dist/bin/next dev") == "leftover-dev-servers"
+    assert kind("/x/bin/node", "node server.js") == "leftover-programs"
+    assert kind("/opt/homebrew/bin/tmux", "tmux new") == ""
+    assert kind("/Applications/A.app/Contents/MacOS/A", "A") == ""
+    assert kind("/System/x/y", "y") == ""
+}

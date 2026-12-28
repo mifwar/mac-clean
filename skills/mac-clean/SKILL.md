@@ -34,6 +34,8 @@ It builds with the [Blood](https://blood-lang.org) compiler and `clang`.
    - `call` — may be the user's own data: ASK (T3 scratch, `lode/tmp`, Codex/Claude sessions,
      Downloads, worktrees, simulators, Apple container data, Android NDK/emulators, Trash).
      Look inside before you recommend one.
+   - `memory` — programs left running (`leftover-*`), no disk space of their own but they fill swap.
+     ASK, name the program, and point out `UNSAVED` files. `mac-clean memory` shows the details.
    - `keep` — listed so nobody re-proposes them (Steam/Stardew, Ardia cache, Codex runtimes,
      nvim state, T3 providers, WhatsApp media).
 3. Report to the user: disk state, totals per tier, a compact table of the big items
@@ -87,6 +89,7 @@ themselves. Agents use the commands below.
 ```sh
 mac-clean status [--json]
 mac-clean scan [--json] [--tier safe|rebuildable|call|keep] [--no-keep]
+mac-clean memory [--top N]
 mac-clean discover [PATH] [--top N] [--json]
 mac-clean clean ID... [--tier safe|rebuildable] [--yes] [--json]
 mac-clean --version

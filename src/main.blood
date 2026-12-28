@@ -6,6 +6,7 @@ mac-clean -n                  same, but only shows what would go
 mac-clean scan                list everything it found
 mac-clean clean ID...         preview; add --yes to delete
 mac-clean clean --tier safe   preview all safe items; add --yes to delete
+mac-clean memory              show what uses memory, and programs left running
 mac-clean discover [PATH]     show the largest things in a folder (--top N)
 mac-clean status              disk, swap, uptime, Full Disk Access
 
@@ -226,7 +227,7 @@ priv fn cmd_clean(
     yes: bool,
     as_json: bool,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Sys } fails { std.sys.IoError } {
-    if tier == "call" || tier == "keep" {
+    if tier == "call" || tier == "keep" || tier == "memory" {
         std.sys.Stdio.eprintln("mac-clean: tier '$tier' requires explicit item ids")
         return 2
     }
@@ -257,12 +258,14 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
     let cache_root = darwin_cache_dir(home)
     let results: Vec<CleanResult> = []
     let freed: i64 = 0
+    let ended: i64 = 0
     let failed = false
     if !dry_run { Sys.progress_start(c"Deleting") }
     for i in 0..selected.len() {
         let .Some(it) = selected.get_view(i) else { continue }
         let r = execute_item(it, home, cache_root, dry_run)
-        freed += if dry_run { r.would_bytes } else { r.bytes }
+        let got = if dry_run { r.would_bytes } else { r.bytes }
+        if r.action == "end" { ended += got } else { freed += got }
         if !r.ok { failed = true }
         results.push(move r)
     }
@@ -279,6 +282,8 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
         push_disk_json(mut out, after)
         out.push_str(",\"freed_measured\":")
         out.push_i64(freed)
+        out.push_str(",\"memory_freed\":")
+        out.push_i64(ended)
         out.push_str(",\"results\":[")
         for i in 0..results.len() {
             if i > 0 { out.push_byte(',') }
@@ -317,7 +322,7 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
         if !r.skipped.is_empty() {
             std.sys.Stdio.write_out("  skip  ${r.id}  ${r.skipped}\n")?
         } else if dry_run {
-            std.sys.Stdio.write_out("  would ${r.id}  ${fmt_bytes(r.would_bytes)}  (${r.paths.len()} paths)\n")?
+            std.sys.Stdio.write_out("  would ${r.id}  ${fmt_bytes(r.would_bytes)}  (${r.paths.len()} ${if r.action == "end" { "programs" } else { "paths" }})\n")?
             let .Some(it) = selected.get_view(i) else { continue }
             for j in 0..it.per_path.len() {
                 std.sys.Stdio.write_out("        ${fmt_bytes(it.per_path[j])}\t${short_path(it.paths[j], home)}\n")?
@@ -331,6 +336,7 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
     }
     if !dry_run {
         std.sys.Stdio.write_out("removed ${fmt_bytes(freed)} measured · disk free ${fmt_gib(before.free)} -> ${fmt_gib(after.free)}\n")?
+        if ended > 0 { std.sys.Stdio.write_out("ended programs that used ${fmt_bytes(ended)} of memory\n")? }
     }
     if failed { 1 } else { 0 }
 }
@@ -385,6 +391,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
 
         if sub == "status" { return cmd_status(home, as_json)? }
+        if sub == "memory" { return cmd_memory(home, top_n)? }
         if sub == "discover" {
             let target = positionals.get_cloned(0) ?? home.clone()
             return cmd_discover(target, home, top_n, as_json)?

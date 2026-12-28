@@ -41,7 +41,8 @@ is piped or captured, so agents and `--json` see no change. `MAC_CLEAN_PROGRESS=
   Google updater `crx_cache`, Raycast updates, wallpaper aerials, WhatsApp Sparkle staging,
   clang module cache, T3 logs >3 days, T3 scratch dirs >7 days, `lode/tmp`, old T3 tool
   versions, `pnpm store prune` (unreferenced packages only).
-- **rebuildable** — costs a redownload or rebuild: stale `.next` builds, Gradle/Cargo/
+- **rebuildable** — costs a redownload or rebuild: project leftovers and `.next` builds unused
+  for 7 days (see below), Gradle/Cargo/
   Playwright caches, old Claude Code builds, old Codex daemon releases, unused Rust
   toolchains, Xcode DerivedData, T3 worktree checkouts.
 - **call** — user data / apps / stacks, never auto-deleted via `--tier`: agent worktrees
@@ -60,8 +61,7 @@ rule / rule list to taste.
 - `clean` refuses paths outside `$HOME` / `DARWIN_USER_CACHE_DIR`, top-level dirs, protected
   parents, anything containing the current working directory, and symlink escapes.
 - Running-process guards: Spotify / Slack / Chrome caches and Codex cache are `BLOCKED` while
-  the app is running. `.next` directories whose project has a running `next dev/build/start`
-  process (matched by process cwd via `lsof`) are skipped.
+  the app is running.
 - Right before deleting, `clean` checks that each path is still the same file or folder it
   measured. If it was replaced or turned into a link, it stays and is reported. Links are
   removed, never followed, and other volumes are never touched.
@@ -75,6 +75,28 @@ rule / rule list to taste.
   user's approval. `manual` items are never auto-deleted.
 - Full Disk Access is respected: `status`/`scan` report which paths are unreadable (WhatsApp
   media, Chrome/Firefox profiles, Mail/Messages, Trash) so the user can grant it.
+
+## Project leftovers
+
+`project-leftovers` finds `node_modules`, `dist`, `build`, `target`, `.build`, `.gradle`, `venv`,
+`.venv`, `.turbo`, `.expo`, `.astro`, `.svelte-kit` and `.nuxt` under `~/code` and
+`~/.t3/worktrees`; `stale-next` does the same for `.next`. `mac-clean clean project-leftovers`
+lists every folder with its size, and says why others were kept.
+
+A folder is offered only when all of this holds; any doubt keeps it:
+
+- Nothing in it changed for 7 days, and all of it can be read.
+- Git ignores it and tracks nothing in it. Folders outside a git repository are never offered.
+- A build file next to it can recreate it (`Cargo.toml`, `Package.swift`, a `build` script, ...);
+  `node_modules` also needs a lockfile.
+- It holds no git repository. `dist`, `build` and `target` also hold no installers, archives,
+  signing keys, R8 `mapping.txt` or `.env` files.
+- No running process has its working folder or program inside that repository.
+- Deleting it can't reach another Mac: in a shared Syncthing folder, `.stignore` must ignore it.
+- It isn't on the keep list.
+
+Sizes are what deleting really frees: hard links and APFS clones count only when every copy is
+among the offered folders.
 
 ## How sizes are measured
 
@@ -139,6 +161,7 @@ Test with `mac-clean scan --tier <tier>` and `mac-clean clean <id>` (dry run).
 
 ```sh
 python3 tests/test_old_claude.py    # the old-claude-versions rule
+python3 tests/test_leftovers.py    # project leftovers: what is offered, every reason to keep
 python3 tests/test_safe_delete.py   # identity check, keep list, failure reports (throwaway homes)
 ```
 

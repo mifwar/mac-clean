@@ -175,6 +175,10 @@ priv fn cmd_scan(home: str, tier_filter: str, no_keep: bool, as_json: bool) -> u
             out.push_u64(it.files)
             out.push_str(",\"action\":")
             push_json_str(mut out, it.action)
+            out.push_str(",\"note\":")
+            push_json_str(mut out, it.note)
+            out.push_str(",\"blocked\":")
+            push_json_str(mut out, it.blocked)
             out.push_str(",\"paths\":[")
             for j in 0..it.paths.len() {
                 if j > 0 { out.push_byte(',') }
@@ -291,6 +295,11 @@ priv fn cmd_clean(
             std.sys.Stdio.write_out("  skip  ${r.id}  ${r.skipped}\n")?
         } else if dry_run {
             std.sys.Stdio.write_out("  would ${r.id}  ${fmt_bytes(r.would_bytes)}  (${r.paths.len()} paths)\n")?
+            let .Some(it) = selected.get_view(i) else { continue }
+            for j in 0..it.per_path.len() {
+                std.sys.Stdio.write_out("        ${fmt_bytes(it.per_path[j])}\t${short_path(it.paths[j], home)}\n")?
+            }
+            if it.per_path.len() > 0 { std.sys.Stdio.write_out("        ${it.note}\n")? }
         } else {
             let st = if r.ok { "ok  " } else { "FAIL" }
             std.sys.Stdio.write_out("  $st  ${r.id}  ${fmt_bytes(r.bytes)}  ${r.title}\n")?

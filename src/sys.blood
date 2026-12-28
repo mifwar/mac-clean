@@ -34,6 +34,9 @@ shareable extern service Sys {
     fn glob_match(pattern: std.ffi.CStr, name: std.ffi.CStr) -> i32 = "mc_glob_match"
     fn remove_tree(path: std.ffi.CStr, dev: u64, ino: u64) -> i32 = "mc_remove_tree"
     fn clear_tree(path: std.ffi.CStr, dev: u64, ino: u64) -> i32 = "mc_clear_tree"
+    fn tree_scan(path: std.ffi.CStr, @ptr mut out: [i64], cutoff: i64, swift: i32) -> i32 = "mc_tree_scan"
+    fn tree_freeable(@ptr slots: [i32], n: i32) -> i64 = "mc_tree_freeable"
+    fn busy_paths(@ptr mut buf: [u8], cap: i32) -> i32 = "mc_busy_paths"
 }
 
 @derive(Copy)

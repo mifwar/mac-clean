@@ -18,7 +18,10 @@ Package {
             "mc_realpath",
             "mc_readlink",
             "mc_tcc_probe",
+            "mc_file_id",
+            "mc_glob_match",
             "mc_remove_tree",
+            "mc_clear_tree",
         ]
         macos: Link {
             c_sources: ["src/sysinfo.c"]

@@ -30,7 +30,10 @@ shareable extern service Sys {
     fn realpath(path: std.ffi.CStr, @ptr mut buf: [u8], cap: i32) -> i32 = "mc_realpath"
     fn readlink(path: std.ffi.CStr, @ptr mut buf: [u8], cap: i32) -> i32 = "mc_readlink"
     fn tcc_probe(path: std.ffi.CStr) -> i32 = "mc_tcc_probe"
-    fn remove_tree(path: std.ffi.CStr) -> i32 = "mc_remove_tree"
+    fn file_id(path: std.ffi.CStr, mut out_dev: u64, mut out_ino: u64) -> i32 = "mc_file_id"
+    fn glob_match(pattern: std.ffi.CStr, name: std.ffi.CStr) -> i32 = "mc_glob_match"
+    fn remove_tree(path: std.ffi.CStr, dev: u64, ino: u64) -> i32 = "mc_remove_tree"
+    fn clear_tree(path: std.ffi.CStr, dev: u64, ino: u64) -> i32 = "mc_clear_tree"
 }
 
 @derive(Copy)
@@ -81,6 +84,25 @@ pub fn lstat_path(path: str) -> LstatResult needs { Sys } {
             return LstatResult { exists: false, size: 0, alloc: 0, dev: 0, kind: 0, mtime: 0 }
         }
         LstatResult { exists: true, size: sz, alloc: al, dev: dv, kind: kd, mtime: mt }
+    }
+}
+
+/// Identifies a file or folder independently of its path. `ino` is 0 when it couldn't be read.
+@derive(Copy)
+pub struct FileId {
+    pub dev: u64
+    pub ino: u64
+}
+
+pub fn file_id(path: str) -> FileId needs { Sys } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => { return FileId { dev: 0, ino: 0 } }
+        }
+        let dev: u64 = 0
+        let ino: u64 = 0
+        if Sys.file_id(cpath, mut dev, mut ino) != 0 { return FileId { dev: 0, ino: 0 } }
+        FileId { dev: dev, ino: ino }
     }
 }
 

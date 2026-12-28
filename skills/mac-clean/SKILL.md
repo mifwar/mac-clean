@@ -51,6 +51,9 @@ missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system py
 ## Rules and traps
 
 - Never delete anything the user did not approve. A question is not approval.
+- To protect something for good, add it to `~/.config/mac-clean/keep` (one path per line) instead
+  of remembering to skip it. Only add or remove lines when the user asks.
+- `clean` exits 1 and prints `FAIL` when something is left; report that, don't call it done.
 - Never `rm` WhatsApp media (`~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Message/Media`).
   It is `keep`; purge it per chat with `wa-stash` / `wa-review`. It needs Full Disk Access to measure.
 - Do not hand-run `du` over `~/Library` or `~/code`: it is slow and overstates APFS clones.
@@ -96,6 +99,6 @@ mac-clean --version
 
 - `scan --json`: `{host, os, time, disk:{free,total,used,percent}, swap, uptime, fda:{granted,denied},
   items:[{id,tier,title,bytes,allocated,files,paths,action,note,blocked?,cmd?,...}], totals}`
-- `clean ID --yes --json`: `{dry_run, before, after, freed_measured, df_delta,
-  results:[{id,action,ok,bytes,paths,skipped?,errors?,output?}]}`
+- `clean ID --yes --json`: `{dry_run, before, after, freed_measured,
+  results:[{id,ok,bytes,paths,skipped,errors}]}`
 - Audit log: `~/.local/state/mac-clean/audit.log` (one line per real clean run).

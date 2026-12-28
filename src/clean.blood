@@ -95,21 +95,21 @@ pub fn check_target(path: str, home: str, cache_root: Option<str>, clear: bool) 
     (true, "")
 }
 
-priv fn remove_path_native(path: str) -> bool needs { Sys } {
+/// Deletes `path` (or only its contents when `clear`), provided it is still `id`.
+/// Returns an empty string on success, otherwise what went wrong.
+priv fn remove_checked(path: str, id: FileId, clear: bool) -> str needs { Sys } {
     provide { std.mem.Arena } {
         let cpath = std.ffi.CStr.from_str(path) catch {
-            std.Malformed { .. } => { return false }
+            std.Malformed { .. } => { return "unusable path" }
         }
-        Sys.remove_tree(cpath) == 0
+        let rc = if clear { Sys.clear_tree(cpath, id.dev, id.ino) } else { Sys.remove_tree(cpath, id.dev, id.ino) }
+        if rc == 0 { return "" }
+        if rc == 1 { "changed since it was scanned, kept" } else { "some of it couldn't be deleted" }
     }
 }
 
 pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: bool) -> CleanResult needs { std.sys.Fs, std.tasks.Tasks, Sys } {
-    let paths_copy: Vec<str> = []
-    for i in 0..it.paths.len() {
-        let .Some(p) = it.paths.get_cloned(i) else { continue }
-        paths_copy.push(move p)
-    }
+    let paths_copy = it.paths.clone()
 
     if !it.blocked.is_empty() {
         return CleanResult {
@@ -140,40 +140,27 @@ pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: b
         let .Some(p) = it.paths.get_cloned(i) else { continue }
         let st = lstat_path(p)
         if !st.exists { continue }
+        if is_clear && st.kind != 2 {
+            errors.push("${short_path(p, home)}: refused (not a folder)")
+            continue
+        }
         let (ok, reason) = check_target(p, home, cache_root, is_clear)
         if !ok {
             errors.push("${short_path(p, home)}: refused ($reason)")
             continue
         }
         let single: Vec<str> = [p.clone()]
-        let m = measure_paths(single.view_of())
-        if is_clear && st.kind == 2 {
-            let children = std.sys.Fs.list(p) catch {
-                std.sys.IoError { .. } => {
-                    errors.push("${short_path(p, home)}: list failed")
-                    continue
-                }
-            }
-            removed += m.physical
-            for j in 0..children.len() {
-                let .Some(ch) = children.get_view(j) else { continue }
-                let cp = "$p/${ch.name}"
-                if !remove_path_native(cp) {
-                    errors.push("${short_path(cp, home)}: remove failed")
-                }
-            }
-        } else {
-            removed += m.physical
-            if !remove_path_native(p) {
-                errors.push("${short_path(p, home)}: remove failed")
-            }
-        }
+        let had = measure_paths(single.view_of()).physical
+        let problem = remove_checked(p, it.ids[i], is_clear)
+        // Count only what is really gone: measure again whenever something may be left.
+        let left = if problem.is_empty() && !is_clear { 0 } else { measure_paths(single.view_of()).physical }
+        if had > left { removed += had - left }
+        if !problem.is_empty() { errors.push("${short_path(p, home)}: $problem") }
     }
 
-    let all_ok = errors.len() == 0 || removed > 0
     CleanResult {
         id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
-        ok: all_ok, dry_run: false, bytes: removed, would_bytes: 0,
+        ok: errors.len() == 0, dry_run: false, bytes: removed, would_bytes: 0,
         skipped: "", paths: move paths_copy, errors: move errors,
     }
 }

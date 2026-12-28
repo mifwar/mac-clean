@@ -185,6 +185,8 @@ def case_syncthing(home):
     assert offered(home) == {"p/node_modules"}
     write(p + "/.stignore", b"!node_modules\nnode_modules\ndist\n")
     assert offered(home) == set()
+    write(p + "/.stignore", b"#include other\nnode_modules\ndist\n")
+    assert offered(home) == set()
     os.chmod(conf, 0)
     os.unlink(p + "/.stignore")
     assert offered(home) == set()

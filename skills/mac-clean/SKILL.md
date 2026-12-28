@@ -5,23 +5,21 @@ description: Clone-aware macOS disk cleanup — scan what is taking space in tie
 
 # mac-clean
 
-`mac-clean` is a clone-aware disk cleanup CLI for macOS. It measures real physical bytes
-(APFS clones counted once via `F_LOG2PHYS_EXT`), ranks candidates into tiers, guards running
-apps and Next.js servers, and deletes only what the user approved. It replaces hand-run
-`du`/`df` archaeology: one scan takes ~1 minute and gives trustworthy numbers.
+`mac-clean` is a disk cleanup CLI for macOS. It measures what deleting really frees (APFS clones
+and hard links counted once), ranks candidates into tiers, guards running apps, and deletes only
+what the user approved. A scan takes some seconds; don't hand-run `du`/`df` instead.
 
 ## Locate / install
 
 ```sh
-command -v mac-clean || ls ~/code/mac-clean/mac-clean ~/Sync/mac-disk-cleanup/bin/mac-clean 2>/dev/null
+command -v mac-clean || ls ~/code/mac-clean/bin/mac-clean 2>/dev/null
 # if missing:
 git clone https://github.com/mifwar/mac-clean.git ~/code/mac-clean && ~/code/mac-clean/install.sh
 ```
 
 `install.sh` symlinks `~/.local/bin/mac-clean` and this skill into `~/.agents/skills/mac-clean`
 (plus `~/.claude/skills/mac-clean` and `~/.codex/skills/mac-clean` when those folders exist).
-The first run compiles `phys.c` into `~/.cache/mac-clean/phys` with `clang`; if clang is
-missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system python3 is fine).
+It builds with the [Blood](https://blood-lang.org) compiler and `clang`.
 
 ## Workflow (follow in order)
 
@@ -29,12 +27,13 @@ missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system py
    If FDA is `no`, tell the user which paths are unreadable (WhatsApp media, Chrome/Firefox
    profiles, Mail/Messages, Trash...) and that granting Full Disk Access to the terminal /
    T3 Code / agent host unlocks them. Never work around TCC.
-2. `mac-clean scan` (add `--json` for structured data) — ranked candidates, ~1 min:
-   - `safe` — pure cache/scratch, regenerates on its own, no user data.
+2. `mac-clean scan` (add `--json` for structured data) — ranked candidates:
+   - `safe` — caches that come back on their own, no user data.
    - `rebuildable` — costs a redownload or rebuild (`project-leftovers`, stale `.next`, old Claude/Codex builds,
      gradle/playwright caches, old tool versions).
-   - `call` — user data / apps / stacks: ASK the user (worktrees, Codex/Claude history,
-     Downloads, Apple container data, simulators, Android NDK/AVDs, Trash).
+   - `call` — may be the user's own data: ASK (T3 scratch, `lode/tmp`, Codex/Claude sessions,
+     Downloads, worktrees, simulators, Apple container data, Android NDK/emulators, Trash).
+     Look inside before you recommend one.
    - `keep` — listed so nobody re-proposes them (Steam/Stardew, Ardia cache, Codex runtimes,
      nvim state, T3 providers, WhatsApp media).
 3. Report to the user: disk state, totals per tier, a compact table of the big items
@@ -64,28 +63,21 @@ missing it falls back to `du` (no clone dedupe). Requires Python 3.9+ (system py
   (then check `git status` before proposing deletion).
 - `du` lies in both directions: APFS clones (pnpm store, node_modules, worktrees) make sums too
   big; cloud placeholders (iCloud, Google Drive) and mounted disk images are not real local
-  usage. `mac-clean` reports physical extents from `phys.c`, and `--json` includes `allocated`
-  (du-like) next to `bytes` (physical) so you can compare.
+  usage. `--json` includes `allocated` (du-like) next to `bytes` (really freed) so you can compare.
 - `.next` and project leftovers are skipped while any process works in that repository, or if used in the last 7 days. Never
   delete `.next` of an active project. Next builds do not use APFS clones (`cp -c` only shares
   blocks at copy time), so deleting stale `.next` is the right move; active ones rebuild in minutes.
-- Running apps guard: Spotify/Slack/Chrome caches and Codex cache are `BLOCKED` while the app
-  runs; quit the app or skip them.
+- Caches of a running app are `BLOCKED`; quit the app or skip them.
 - Syncthing: folders shared send-receive replicate deletions. `.stignore` is per device.
   `lode/tmp` and `.next` in shared folders can propagate to the peer unless its `.stignore`
   ignores them. Never delete `*.sync-conflict-*` or `.git` blindly.
-- `pnpm-store-prune` runs `pnpm store prune` with whichever pnpm owns the big store (PATH pnpm,
-  vite-plus pnpm, corepack pnpm 11+); it only removes unreferenced packages and reports freed
-  space from df after the run.
 - Swap: heavy browser tabs (Ardia/Chromium helpers) can pin GBs of swap on disk. Closing or
   restarting them frees space without deleting anything.
 - `manual` items (worktrees, simulator devices, container data) are never auto-deleted: inspect
   with `git status`, `xcrun simctl delete <UUID>` (with
   `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`), or `container ls -a` /
   `container system df`.
-- Extending: rules are `@rule` functions in `mac-clean`; each returns items via
-  `mk(id, tier, title, paths, note=..., action=...)` with `action` in `rm`, `clear`, `cmd`,
-  `manual`, `keep`. Test with `mac-clean scan --tier <tier>` and `mac-clean clean <id>` (dry run).
+- Adding a rule: see "Extending" in the README.
 
 ## Commands
 
@@ -102,8 +94,8 @@ mac-clean --version
 
 ## JSON
 
-- `scan --json`: `{host, os, time, disk:{free,total,used,percent}, swap, uptime, fda:{granted,denied},
-  items:[{id,tier,title,bytes,allocated,files,paths,action,note,blocked?,cmd?,...}], totals}`
+- `scan --json`: `{version, host, os, disk:{free,total,used,percent}, swap,
+  items:[{id,tier,title,bytes,allocated,files,paths,action,note,blocked}]}`
 - `clean ID --yes --json`: `{dry_run, before, after, freed_measured,
   results:[{id,ok,bytes,paths,skipped,errors}]}`
 - Audit log: `~/.local/state/mac-clean/audit.log` (one line per real clean run).

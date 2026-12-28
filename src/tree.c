@@ -1,6 +1,7 @@
 /* Fast read-only facts about a folder tree: one getattrlistbulk call per batch of entries
  * returns names, sizes, times and clone counts, so no file has to be opened. */
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
 #include <unistd.h>
@@ -27,6 +29,7 @@ typedef struct {
     size_t len, cap;
     int64_t files, alloc, plain, newest, errors, flags, cutoff;
     uint32_t dev;
+    volatile int *stop; /* shared by all parts of one scan */
 } Tree;
 
 enum { HAS_GIT = 1, HAS_RELEASE = 2 };
@@ -61,6 +64,46 @@ static int64_t private_size(int dir, const char *name) {
     return got.len == sizeof(got) ? got.size : -1;
 }
 
+static void walk(int fd, Tree *t, int depth, int swift);
+
+/* Near the top, subfolders are scanned in parallel, each into its own Tree. */
+enum { PARALLEL_DEPTH = 3 };
+
+typedef struct { char *name; int swift; Tree tree; } Part;
+typedef struct { Part *parts; int fd, depth; } Parts;
+
+static void walk_sub(int fd, const char *name, Tree *t, int depth, int swift) {
+    int sub = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sub < 0) { t->errors++; return; }
+    walk(sub, t, depth, swift);
+    close(sub);
+}
+
+static void walk_part(void *context, size_t i) {
+    Parts *all_parts = context;
+    Part *p = &all_parts->parts[i];
+    walk_sub(all_parts->fd, p->name, &p->tree, all_parts->depth + 1, p->swift);
+}
+
+static void merge(Tree *t, Tree *from) {
+    if (from->len) {
+        Rec *more = realloc(t->recs, (t->len + from->len) * sizeof(Rec));
+        if (more) {
+            memcpy(more + t->len, from->recs, from->len * sizeof(Rec));
+            t->recs = more;
+            t->len += from->len;
+            t->cap = t->len;
+        } else t->errors++;
+    }
+    free(from->recs);
+    t->files += from->files;
+    t->alloc += from->alloc;
+    t->plain += from->plain;
+    t->errors += from->errors;
+    t->flags |= from->flags;
+    if (from->newest > t->newest) t->newest = from->newest;
+}
+
 static void walk(int fd, Tree *t, int depth, int swift) {
     if (depth > 200) { t->errors++; return; }
     struct attrlist want;
@@ -73,8 +116,11 @@ static void walk(int fd, Tree *t, int depth, int swift) {
     size_t size = 128 * 1024;
     char *buf = malloc(size);
     if (!buf) { t->errors++; return; }
+    Part *parts = NULL;
+    size_t part_len = 0;
     for (;;) {
-        if (t->newest > t->cutoff) break; /* in use, so the rest doesn't matter */
+        if (t->newest > t->cutoff) *t->stop = 1;
+        if (*t->stop) break; /* in use, so the rest doesn't matter */
         int n = getattrlistbulk(fd, &want, buf, size, FSOPT_ATTR_CMN_EXTENDED);
         if (n < 0) t->errors++;
         if (n <= 0) break;
@@ -117,10 +163,19 @@ static void walk(int fd, Tree *t, int depth, int swift) {
             if (strcmp(name, ".git") == 0 && !(swift && depth == 2)) t->flags |= HAS_GIT;
             if (type == VDIR) {
                 if ((uint32_t)dev != t->dev) { t->errors++; continue; }
-                int sub = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-                if (sub < 0) { t->errors++; continue; }
-                walk(sub, t, depth + 1, swift && (depth > 0 || strcmp(name, "checkouts") == 0));
-                close(sub);
+                int sub_swift = swift && (depth > 0 || strcmp(name, "checkouts") == 0);
+                if (depth >= PARALLEL_DEPTH) { walk_sub(fd, name, t, depth + 1, sub_swift); continue; }
+                Part *more = realloc(parts, (part_len + 1) * sizeof(Part));
+                char *copy = strdup(name);
+                if (more) parts = more;
+                if (!more || !copy) { free(copy); t->errors++; continue; }
+                Part *p = &parts[part_len++];
+                memset(p, 0, sizeof(*p));
+                p->name = copy;
+                p->swift = sub_swift;
+                p->tree.dev = t->dev;
+                p->tree.cutoff = t->cutoff;
+                p->tree.stop = t->stop;
                 continue;
             }
             t->files++;
@@ -139,6 +194,21 @@ static void walk(int fd, Tree *t, int depth, int swift) {
         }
     }
     free(buf);
+    Parts work = {parts, fd, depth};
+    if (part_len) dispatch_apply_f(part_len, DISPATCH_APPLY_AUTO, &work, walk_part);
+    for (size_t i = 0; i < part_len; i++) {
+        merge(t, &parts[i].tree);
+        free(parts[i].name);
+    }
+    free(parts);
+}
+
+/* Parallel scans hold many folders open; shells often allow only 256. */
+__attribute__((constructor)) static void allow_open_files(void) {
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r) != 0 || r.rlim_cur >= 4096) return;
+    r.rlim_cur = r.rlim_max < 4096 ? r.rlim_max : 4096;
+    setrlimit(RLIMIT_NOFILE, &r);
 }
 
 /* out: files, allocated bytes, newest change, errors, flags. Stops early, with incomplete facts,
@@ -150,6 +220,8 @@ int32_t mc_tree_scan(const char *path, int64_t *out, int64_t cutoff, int32_t swi
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    volatile int stop = 0;
+    t.stop = &stop;
     t.cutoff = cutoff;
     t.dev = (uint32_t)st.st_dev;
     t.newest = st.st_mtimespec.tv_sec;

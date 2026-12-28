@@ -214,6 +214,9 @@ static int remove_at(int parent, const char *name, dev_t dev) {
 }
 
 static int remove_contents(int fd, dev_t dev) {
+    /* Some caches (dotslash, Go modules) make their own folders read-only. */
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_uid == getuid() && (st.st_mode & S_IRWXU) != S_IRWXU) fchmod(fd, (st.st_mode & 07777) | S_IRWXU);
     int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd < 0) return -1;
     DIR *d = fdopendir(dup_fd);

@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -114,7 +115,7 @@ def case_dry_run_deletes_nothing(home):
 def case_failure_is_reported_and_not_counted(home):
     write(home + "/.npm/_npx/ok/f", 1 << 20)
     stuck = write(home + "/.npm/_npx/stuck/f", 4 << 20)
-    os.chmod(os.path.dirname(stuck), 0o555)
+    os.chflags(stuck, stat.UF_IMMUTABLE)
     try:
         code, out, _ = clean(home, "npm-npx", "--yes")
         r = out["results"][0]
@@ -122,7 +123,15 @@ def case_failure_is_reported_and_not_counted(home):
         assert os.path.exists(stuck) and not os.path.exists(home + "/.npm/_npx/ok")
         assert r["bytes"] == out["freed_measured"] == 1 << 20, r["bytes"]
     finally:
-        os.chmod(os.path.dirname(stuck), 0o755)
+        os.chflags(stuck, 0)
+
+
+def case_read_only_cache_folders_go(home):
+    write(home + "/Library/Caches/dotslash/ab/x/f")
+    os.chmod(home + "/Library/Caches/dotslash/ab/x", 0o555)
+    os.chmod(home + "/Library/Caches/dotslash/ab", 0o555)
+    code, out, _ = clean(home, "dotslash-cache", "--yes")
+    assert code == 0 and os.listdir(home + "/Library/Caches/dotslash") == [], out
 
 
 def case_keep_list_protects_branch_and_size(home):

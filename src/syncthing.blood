@@ -1,0 +1,97 @@
+namespace mac_clean
+
+/// Deleting in a folder Syncthing shares also deletes on the other device, unless it is ignored.
+pub struct Shared { pub path: str, pub ignores: Vec<str>, pub exempt: Vec<str> }
+
+priv fn attribute(tag: str, name: str) -> str {
+    let mark = " $name=\""
+    let at = tag.find(mark) catch { NotFound { .. } => { return "" } }
+    let rest: str = "${tag[at + mark.len()..tag.len()]}"
+    let end = rest.find("\"") catch { NotFound { .. } => { return "" } }
+    let raw: str = "${rest[0..end]}"
+    raw.replace("&#34;", "\"").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Which folder names a .stignore surely ignores at any depth ("*" is everything), and which it
+/// exempts. Stops at the first line it can't judge, because that could change the answer.
+priv fn read_ignores(text: str) -> (Vec<str>, Vec<str>) {
+    let out: Vec<str> = []
+    let exempt: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim().clone()
+        if l.is_empty() || l.starts_with("//") { continue }
+        if l.starts_with("#") { return (out, exempt) }
+        if l.starts_with("!") {
+            // `!/*/memory/**` exempts what is called "memory".
+            if l.ends_with("/**") { l = "${l[0..l.len() - 3]}" }
+            let name = path_basename("/${l[1..l.len()]}")
+            if name.is_empty() || name.contains("*") || name.contains("?") || name.contains("[") || name.contains("(") { return (out, exempt) }
+            exempt.push(name)
+            continue
+        }
+        while l.starts_with("(?d)") || l.starts_with("(?i)") { l = "${l[4..l.len()]}" }
+        if l.starts_with("**/") { l = "${l[3..l.len()]}" }
+        if !l.contains("/") { out.push(l) }
+    }
+    (out, exempt)
+}
+
+/// None when Syncthing is set up but its settings can't be read.
+pub fn shared_folders(home: str) -> Option<Vec<Shared>> needs { std.sys.Fs, Sys } {
+    let out: Vec<Shared> = []
+    let file = "$home/Library/Application Support/Syncthing/config.xml"
+    if !lstat_path(file).exists { return .Some(out) }
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let parts = text.split("<folder ")
+    for i in 1..parts.len() {
+        let body = parts[i].split("</folder>")[0].clone()
+        // Every folder lists this Mac too, so one device means it isn't shared.
+        if body.count("<device ") < 2 { continue }
+        let path = attribute(" ${body.split(">")[0]}", "path")
+        if path == "~" || path.starts_with("~/") { path = "$home${path[1..path.len()]}" }
+        while path.len() > 1 && path.ends_with("/") { path = "${path[0..path.len() - 1]}" }
+        if !path.starts_with("/") { return .None }
+        let ignores: Vec<str> = std.sys.Fs.read_text("$path/.stignore").lines() catch {
+            std.sys.IoError { .. } => []
+            std.Malformed { .. } => []
+        }
+        let (names, exempt) = read_ignores(std.text.join(ignores, "\n"))
+        out.push(Shared { path: realpath_str(path), ignores: names, exempt: exempt })
+    }
+    .Some(out)
+}
+
+pub fn spreads(shared: Vec<Shared>, path: str) -> bool needs { Sys } {
+    for i in 0..shared.len() {
+        let root = "${shared[i].path}/"
+        if !path.starts_with(root) { continue }
+        let parts = "${path[root.len()..path.len()]}".split("/")
+        let ignored = false
+        for k in 0..parts.len() { if shared[i].ignores.contains(parts[k]) || shared[i].ignores.contains("*") { ignored = true } }
+        for k in 0..parts.len() { if shared[i].exempt.contains(parts[k]) { ignored = false } }
+        // An exempted name may sit anywhere inside a folder, so only single files are sure.
+        if !ignored || (shared[i].exempt.len() > 0 && lstat_path(path).kind == 2) { return true }
+    }
+    false
+}
+
+test "syncthing ignores and shared paths" {
+    let t = "// note\n(?d)**/node_modules\n.git\nsub/dir\n/rooted\n!keep\nbuild\n"
+    let (names, exempt) = read_ignores(t)
+    assert names == ["node_modules", ".git", "build"]
+    assert exempt == ["keep"]
+    let (all, _) = read_ignores("!/*/memory\n!/*/memory/**\n*\n")
+    assert all == ["*"]
+    provide { Sys } {
+        let s: Vec<Shared> = [Shared { path: "/a/b", ignores: ["node_modules"], exempt: [] }]
+        assert !spreads(s, "/a/b/x/node_modules")
+        assert spreads(s, "/a/b/x/dist")
+        assert !spreads(s, "/a/bc/dist")
+    }
+    assert attribute(" id=\"x\" path=\"/a &amp; b\"", "path") == "/a & b"
+}

@@ -250,28 +250,39 @@ pub fn darwin_cache_dir(home: str) -> Option<str> needs { std.sys.Process, Sys }
     .None
 }
 
-pub fn running_basenames() -> Set<str> needs { std.sys.Process } {
-    let names: Set<str> = Set.new()
-    let cmd = std.sys.command("ps")
-    cmd.args.push("-Ao")
-    cmd.args.push("comm=")
-    let res: Option<str> = try {
-        let r = std.sys.Process.run(cmd)?
-        .Some(r.stdout)
-    } catch {
-        std.sys.IoError { .. } => .None
-        std.sys.Nonzero { .. } => .None
+/// Working folders and programs of running processes; None when they can't be listed.
+pub fn busy_paths() -> Option<Vec<str>> needs { Sys } {
+    let cap: u64 = 1048576
+    let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let n = Sys.busy_paths(mut buf.slice_mut(0, cap), cap.to_i32())
+    if n <= 0 || n.to_u64() > cap { return .None }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) catch {
+        std.Malformed { .. } => { return .None }
     }
-    let .Some(stdout) = res else { return names }
-    let lines = stdout.lines()
-    for i in 0..lines.len() {
-        let .Some(ln) = lines.get_view(i) else { continue }
-        let t = ln.trim()
-        if t.is_empty() { continue }
-        let base = path_basename(t)
-        let _ = names.insert(move base)
+    .Some(text.lines())
+}
+
+/// Names of the real folders (not links) directly in `path`.
+pub fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => { return out }
     }
-    names
+    for i in 0..entries.len() { if lstat_path("$path/${entries[i].name}").kind == 2 { out.push(entries[i].name.clone()) } }
+    out
+}
+
+/// Regular files directly in `path` last changed before `cutoff`.
+pub fn old_files_in(path: str, cutoff: i64) -> Vec<str> needs { std.sys.Fs, Sys } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => { return out }
+    }
+    for i in 0..entries.len() {
+        let st = lstat_path("$path/${entries[i].name}")
+        if st.kind == 1 && st.mtime < cutoff { out.push(entries[i].name.clone()) }
+    }
+    out
 }
 
 pub fn path_basename(path: str) -> str {

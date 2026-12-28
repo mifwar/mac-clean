@@ -1,0 +1,71 @@
+namespace mac_clean
+
+/// Caches at fixed places. Add a line here for a new one; `app` blocks it while that app runs.
+/// Not here on purpose: Raycast's cache (clipboard history) and anything an app can't fetch again.
+pub fn add_caches(w: World, mut out: Vec<CandidateRule>) needs { std.sys.Process, Sys } {
+    let h = w.home
+    let caches = "$h/Library/Caches"
+    let support = "$h/Library/Application Support"
+    let again = "Downloaded again when needed."
+    let rebuilt = "Rebuilt when needed."
+
+    w.add(mut out, "blood-cache", "safe", "Blood compiler cache", ["$h/.cache/blood"], "clear", "The next build of each project takes a few seconds longer.", "blood")
+    w.add(mut out, "t3-updater", "safe", "T3 updater download cache", ["$caches/t3code-updater"], "clear", again, "")
+    w.add(mut out, "t3-caches-npm", "safe", "T3 npm cache for agent CLIs", ["$h/.t3/caches/npm"], "clear", again, "")
+    w.add(mut out, "codex-cache", "safe", "Codex cache", ["$h/.codex/cache"], "clear", again, "codex")
+    w.add(mut out, "npm-npx", "safe", "npm npx cache (~/.npm/_npx)", ["$h/.npm/_npx"], "clear", again, "")
+    w.add(mut out, "npm-cacache", "safe", "npm package cache (~/.npm/_cacache)", ["$h/.npm/_cacache"], "clear", again, "")
+    w.add(mut out, "pnpm-cache", "safe", "pnpm metadata cache", ["$caches/pnpm"], "clear", again, "")
+    w.add(mut out, "yarn-cache", "safe", "Yarn cache", ["$caches/Yarn"], "clear", again, "")
+    w.add(mut out, "bun-cache", "safe", "Bun install cache", ["$h/.bun/install/cache"], "clear", again, "")
+    w.add(mut out, "uv-cache", "safe", "uv (Python) package cache", ["$h/.cache/uv"], "clear", again, "")
+    w.add(mut out, "pip-cache", "safe", "pip cache", ["$caches/pip"], "clear", again, "")
+    w.add(mut out, "homebrew-cache", "safe", "Homebrew download cache", ["$caches/Homebrew"], "clear", again, "")
+    w.add(mut out, "cocoapods-cache", "safe", "CocoaPods cache", ["$caches/CocoaPods"], "clear", again, "")
+    w.add(mut out, "node-gyp-cache", "safe", "node-gyp headers", ["$caches/node-gyp"], "clear", again, "")
+    w.add(mut out, "electron-cache", "safe", "Electron downloads", ["$caches/electron", "$caches/electron-builder"], "clear", again, "")
+    w.add(mut out, "go-build-cache", "safe", "Go build cache", ["$caches/go-build"], "clear", rebuilt, "")
+    w.add(mut out, "dotslash-cache", "safe", "DotSlash downloads (React Native DevTools and others)", ["$caches/dotslash"], "clear", again, "")
+    w.add(mut out, "clojure-lsp-cache", "safe", "clojure-lsp analysis cache", ["$h/.cache/clojure-lsp"], "clear", rebuilt, "")
+    w.add(mut out, "maps-cache", "safe", "Apple Maps tiles", ["$caches/GeoServices"], "clear", again, "")
+    w.add(mut out, "google-updater-cache", "safe", "Google updater crx_cache", ["$support/Google/GoogleUpdater/crx_cache"], "clear", again, "")
+    w.add(mut out, "raycast-updates", "safe", "Raycast old update downloads", ["$support/com.raycast.macos/Updates"], "clear", again, "")
+    w.add(mut out, "wallpaper-aerials", "safe", "macOS wallpaper aerial videos", ["$support/com.apple.wallpaper/aerials"], "clear", again, "")
+    w.add(mut out, "whatsapp-sparkle", "safe", "WhatsApp updater downloads", ["$caches/net.whatsapp.WhatsApp/org.sparkle-project.Sparkle"], "clear", again, "")
+    w.add(mut out, "spotify-cache", "safe", "Spotify caches", ["$caches/com.spotify.client", "$support/Spotify/PersistentCache"], "clear", again, "Spotify")
+    w.add(mut out, "chrome-cache", "safe", "Chrome HTTP cache", ["$caches/Google/Chrome", "$caches/Google/Chrome-headless"], "clear", "Profiles are untouched.", "Google Chrome")
+    if w.wants("clang-modulecache") {
+        if darwin_cache_dir(h) is .Some(d) {
+            w.add(mut out, "clang-modulecache", "safe", "Clang module cache", ["$d/clang/ModuleCache"], "clear", rebuilt, "")
+        }
+    }
+
+    // Electron apps all keep the same rebuildable folders; logins and app data live elsewhere.
+    let apps: Vec<(str, str, str, Vec<str>)> = [
+        ("t3-cache", "T3 Code", "T3 Code", ["t3code-v2", "t3code-backend-recovery"]),
+        ("slack-cache", "Slack", "Slack", ["Slack"]),
+        ("discord-cache", "Discord", "Discord", ["discord"]),
+        ("figma-cache", "Figma", "Figma", ["Figma", "Figma/DesktopProfile/v38"]),
+        ("vscode-cache", "VS Code", "Visual Studio Code", ["Code"]),
+        ("claude-app-cache", "Claude app", "Claude", ["Claude"]),
+        ("codex-app-cache", "Codex app", "Codex", ["Codex"]),
+    ]
+    let kinds: Vec<str> = ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GraphiteDawnCache", "CachedData"]
+    for i in 0..apps.len() {
+        let paths: Vec<str> = []
+        for d in 0..apps[i].3.len() {
+            for k in 0..kinds.len() {
+                let p = "$support/${apps[i].3[d]}/${kinds[k]}"
+                if lstat_path(p).kind == 2 { paths.push(p) }
+            }
+        }
+        w.add(mut out, apps[i].0, "safe", "${apps[i].1} caches", paths, "clear", "Rebuilt on next launch; logins and data are untouched.", apps[i].2)
+    }
+
+    w.add(mut out, "gradle-caches", "rebuildable", "Gradle dependency cache", ["$h/.gradle/caches"], "clear", "The next Android build downloads its dependencies again.", "")
+    w.add(mut out, "cargo-registry", "rebuildable", "Cargo registry cache", ["$h/.cargo/registry"], "clear", again, "")
+    w.add(mut out, "go-modules", "rebuildable", "Go module cache", ["$h/go/pkg/mod"], "clear", again, "")
+    w.add(mut out, "playwright-cache", "rebuildable", "Playwright browsers", ["$caches/ms-playwright"], "clear", "`playwright install` downloads them again.", "")
+    w.add(mut out, "xcode-deriveddata", "rebuildable", "Xcode DerivedData", ["$h/Library/Developer/Xcode/DerivedData"], "clear", rebuilt, "Xcode")
+    w.add(mut out, "t3-worktree-checkouts", "rebuildable", "T3 cached git checkouts", ["$h/.t3/caches/worktree-checkouts"], "clear", again, "")
+}

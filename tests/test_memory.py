@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -158,6 +159,53 @@ def case_unsaved_changes_that_cannot_be_copied_are_never_forced(lab):
     p = run(lab.home, "clean", "leftover-nvim", "--yes", NO_RECOVERY="1")
     assert p.returncode == 1 and "couldn't be copied" in p.stdout, p.stdout
     assert running(pid)
+
+
+def case_a_nested_neovim_with_unsaved_text_is_left_running(lab):
+    pid = lab.orphan("nvim", "--embed", CHILD="1", DEAF="1")
+    time.sleep(1)
+    child = int(subprocess.check_output(["pgrep", "-P", str(pid)]))
+    swap_file(lab.home, child, b"~me/inner.md")
+    p = run(lab.home, "clean", "leftover-nvim", "--yes")
+    assert p.returncode == 1 and "a Neovim it started" in p.stdout, p.stdout
+    assert running(pid) and running(child)
+
+
+def case_real_neovim_text_is_kept_exactly(lab):
+    nvim = shutil.which("nvim")
+    if not nvim:
+        print("   (skipped: nvim isn't installed)")
+        return
+    # Outside HOME: nvim stores names under HOME as ~user/..., which would point elsewhere.
+    work = os.path.realpath(tempfile.mkdtemp(prefix="mac-clean-nvim-"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "NVIM"))}
+    env["HOME"] = lab.home
+    note, sock, fifo = work + "/note.md", work + "/s", work + "/in"
+    with open(work + "/.editorconfig", "w") as fh:
+        fh.write("root = true\n[*]\ntrim_trailing_whitespace = true\n")
+    with open(note, "w") as fh:
+        fh.write("on disk\n")
+    os.mkfifo(fifo)
+    start = 'exec 3<>"$1"; "$2" --embed --headless -u NONE --listen "$3" "$4" <&3 >/dev/null 2>&1 & echo $!'
+    pid = int(subprocess.check_output(["/bin/sh", "-c", start, "sh", fifo, nvim, sock, note], env=env, cwd=work))
+    try:
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.1)
+        for expr in ('setline(1, ["trailing   ", "emoji \U0001F600"] + repeat([repeat("a", 40)], 1500000))', 'execute("preserve")'):
+            subprocess.run([nvim, "--clean", "--headless", "--server", sock, "--remote-expr", expr], env=env, check=True, capture_output=True, timeout=60)
+        os.kill(pid, signal.SIGSTOP)
+        p = run(lab.home, "clean", "leftover-nvim", "--yes")
+        assert p.returncode == 0 and "forced to quit" in p.stdout, p.stdout
+        assert not running(pid)
+        with open(recovered(lab.home)[-1], "rb") as fh:
+            text = fh.read()
+        assert text == ("trailing   \nemoji \U0001F600\n" + ("a" * 40 + "\n") * 1500000).encode(), text[:80]
+    finally:
+        if running(pid):
+            os.kill(pid, signal.SIGKILL)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def case_needs_an_explicit_choice(lab):

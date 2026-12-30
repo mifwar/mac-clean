@@ -308,6 +308,11 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
                 if j > 0 { out.push_byte(',') }
                 push_json_str(mut out, r.errors[j])
             }
+            out.push_str("],\"notes\":[")
+            for j in 0..r.notes.len() {
+                if j > 0 { out.push_byte(',') }
+                push_json_str(mut out, r.notes[j])
+            }
             out.push_str("]}")
         }
         out.push_str("]}\n")
@@ -336,6 +341,7 @@ pub fn run_clean(home: str, selected: Vec<ScanItem>, dry_run: bool, as_json: boo
             let st = if r.ok { "ok  " } else { "FAIL" }
             std.sys.Stdio.write_out("  $st  ${r.id}  ${fmt_bytes(r.bytes)}  ${r.title}\n")?
             for j in 0..r.errors.len() { std.sys.Stdio.write_out("        ${r.errors[j]}\n")? }
+            for j in 0..r.notes.len() { std.sys.Stdio.write_out("        ${r.notes[j]}\n")? }
         }
     }
     if dry_run && picked {

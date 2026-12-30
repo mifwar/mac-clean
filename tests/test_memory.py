@@ -5,6 +5,7 @@ Starts small programs of its own with a throwaway HOME; mac-clean only looks at 
 same HOME, so nothing else on the Mac can be ended. Run: python3 tests/test_memory.py
 """
 import ctypes
+import glob
 import json
 import os
 import shutil
@@ -17,10 +18,20 @@ from test_safe_delete import BIN, ROOT, keep, write
 
 SOURCE = r"""
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
+    /* Stands in for `nvim -r N.swp ... -c "w N.txt"`. */
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "-r")) {
+            if (getenv("NO_RECOVERY")) return 1;
+            char out[64];
+            snprintf(out, sizeof(out), "%.*s.txt", (int)strcspn(argv[i + 1], "."), argv[i + 1]);
+            FILE *f = fopen(out, "w");
+            return !f || fputs("recovered\n", f) < 0 || fclose(f);
+        }
     size_t mb = (size_t)atoi(getenv("MB"));
     if (getenv("DEAF")) signal(SIGTERM, SIG_IGN);
     if (getenv("CHILD")) { unsetenv("CHILD"); if (fork() == 0) execv(argv[0], argv); }
@@ -54,8 +65,8 @@ class Lab:
         subprocess.run(["pkill", "-KILL", "-f", self.home + "/bin/"])
 
 
-def run(home, *args):
-    p = subprocess.run([BIN, *args], capture_output=True, text=True, env=dict(os.environ, HOME=home), cwd="/")
+def run(home, *args, **env):
+    p = subprocess.run([BIN, *args], capture_output=True, text=True, env=dict(os.environ, HOME=home, **env), cwd="/")
     return p
 
 
@@ -121,7 +132,11 @@ def case_ends_the_program_and_its_children(lab):
     assert running(bystander)
 
 
-def case_unsaved_changes_are_named_and_never_forced(lab):
+def recovered(home):
+    return sorted(glob.glob(home + "/.local/state/mac-clean/recovered/*/*"))
+
+
+def case_unsaved_changes_are_copied_before_forcing(lab):
     pid = lab.orphan("nvim", "--embed", DEAF="1")
     clean = lab.orphan("nvim", "--embed", "x")
     time.sleep(1)
@@ -131,8 +146,18 @@ def case_unsaved_changes_are_named_and_never_forced(lab):
     assert sum("UNSAVED: ~me/notes.md" in x and "pid %d" % pid in x for x in labels) == 1, labels
     assert not any("saved" in x for x in labels if "pid %d" % clean in x), labels
     p = run(lab.home, "clean", "leftover-nvim", "--yes")
-    assert p.returncode == 1 and "still running" in p.stdout, p.stdout
-    assert running(pid) and not running(clean)
+    assert p.returncode == 0 and "forced to quit" in p.stdout, p.stdout
+    assert not running(pid) and not running(clean)
+    assert [os.path.basename(x) for x in recovered(lab.home)] == ["0.swp", "0.txt"], recovered(lab.home)
+
+
+def case_unsaved_changes_that_cannot_be_copied_are_never_forced(lab):
+    pid = lab.orphan("nvim", "--embed", DEAF="1")
+    time.sleep(1)
+    swap_file(lab.home, pid, b"~me/notes.md")
+    p = run(lab.home, "clean", "leftover-nvim", "--yes", NO_RECOVERY="1")
+    assert p.returncode == 1 and "couldn't be copied" in p.stdout, p.stdout
+    assert running(pid)
 
 
 def case_needs_an_explicit_choice(lab):

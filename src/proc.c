@@ -1,9 +1,12 @@
 /* Running programs of this user: what they use, where they came from, and ending them. */
+#include <copyfile.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <libproc.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +14,7 @@
 #include <sys/proc_info.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -189,6 +193,57 @@ int32_t mc_unsaved_in(const char *path, int64_t pid, int64_t start, uint8_t *buf
     if (len > cap) len = cap;
     memcpy(buf, b + NAME, (size_t)len);
     return len;
+}
+
+static int make_folders(const char *dir) {
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s", dir) >= (int)sizeof(p)) return -1;
+    for (char *s = p + 1;; s++) {
+        if (*s != '/' && *s) continue;
+        char c = *s;
+        *s = 0;
+        if (mkdir(p, 0700) && errno != EEXIST) return -1;
+        if (!c) return 0;
+        *s = c;
+    }
+}
+
+/* Copies the swap file into `dir` as N.swp, then has the same Neovim write its text to N.txt.
+ * Returns 0 only when both are there and recovery reported no error. */
+int32_t mc_keep_unsaved(int64_t pid, const char *swap, const char *dir, int32_t n) {
+    char copy[32], text[32], write_cmd[64], exe[PROC_PIDPATHINFO_MAXSIZE], path[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%d.swp", n);
+    snprintf(text, sizeof(text), "%d.txt", n);
+    snprintf(write_cmd, sizeof(write_cmd), "w %s", text);
+    if (make_folders(dir)) return -1;
+    if (snprintf(path, sizeof(path), "%s/%s", dir, copy) >= (int)sizeof(path) || copyfile(swap, path, NULL, COPYFILE_DATA | COPYFILE_EXCL)) return -1;
+    if (proc_pidpath((pid_t)pid, exe, sizeof(exe)) <= 0) return -1;
+
+    char *argv[] = {exe, "--clean", "--headless", "-n", "-i", "NONE", "-r", copy,
+                    "-c", "if v:errmsg != '' | cquit | endif", "-c", write_cmd, "-c", "qa!", NULL};
+    extern char **environ;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    /* The replacement without _np needs macOS 26. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    posix_spawn_file_actions_addchdir_np(&fa, dir);
+#pragma clang diagnostic pop
+    for (int fd = 0; fd < 3; fd++) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", O_RDWR, 0);
+    pid_t child;
+    int failed = posix_spawn(&child, exe, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (failed) return -1;
+
+    int status = 0, done = 0;
+    for (int wait = 0; wait < 100 && !done; wait++) {
+        done = waitpid(child, &status, WNOHANG) == child;
+        if (!done) usleep(100000);
+    }
+    if (!done) { kill(child, SIGKILL); waitpid(child, &status, 0); return -1; }
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/%s", dir, text);
+    return WIFEXITED(status) && !WEXITSTATUS(status) && !stat(path, &st) ? 0 : -1;
 }
 
 int64_t mc_own_pid(void) { return getpid(); }

@@ -12,6 +12,8 @@ pub struct CleanResult {
     pub skipped: str
     pub paths: Vec<str>
     pub errors: Vec<str>
+    /// Things to know about what succeeded.
+    pub notes: Vec<str>
 }
 
 priv fn is_deny_clear(rp: str, home: str) -> bool {
@@ -115,35 +117,37 @@ pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: b
         return CleanResult {
             id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
             ok: true, dry_run: dry_run, bytes: 0, would_bytes: 0,
-            skipped: it.blocked.clone(), paths: move paths_copy, errors: [],
+            skipped: it.blocked.clone(), paths: move paths_copy, errors: [], notes: [],
         }
     }
     if it.action == "manual" || it.action == "keep" {
         return CleanResult {
             id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
             ok: true, dry_run: dry_run, bytes: 0, would_bytes: 0,
-            skipped: "manual action - not auto-deletable", paths: move paths_copy, errors: [],
+            skipped: "manual action - not auto-deletable", paths: move paths_copy, errors: [], notes: [],
         }
     }
     if dry_run {
         return CleanResult {
             id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
             ok: true, dry_run: true, bytes: 0, would_bytes: it.bytes,
-            skipped: "", paths: move paths_copy, errors: [],
+            skipped: "", paths: move paths_copy, errors: [], notes: [],
         }
     }
 
     let removed: i64 = 0
     let errors: Vec<str> = []
     if it.action == "end" {
+        let notes: Vec<str> = []
         for i in 0..it.paths.len() {
-            let problem = end_program(it.paths[i], it.ids[i])
+            let (problem, note) = end_program(it.paths[i], it.ids[i], home)
+            if !note.is_empty() { notes.push(note) }
             if problem.is_empty() { removed += it.per_path[i] } else { errors.push("${it.paths[i]}: $problem") }
         }
         return CleanResult {
             id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
             ok: errors.len() == 0, dry_run: false, bytes: removed, would_bytes: 0,
-            skipped: "", paths: move paths_copy, errors: move errors,
+            skipped: "", paths: move paths_copy, errors: move errors, notes: move notes,
         }
     }
     let is_clear = it.action == "clear"
@@ -178,7 +182,7 @@ pub fn execute_item(it: ScanItem, home: str, cache_root: Option<str>, dry_run: b
     CleanResult {
         id: it.id.clone(), tier: it.tier.clone(), title: it.title.clone(), action: it.action.clone(),
         ok: errors.len() == 0, dry_run: false, bytes: removed, would_bytes: 0,
-        skipped: "", paths: move paths_copy, errors: move errors,
+        skipped: "", paths: move paths_copy, errors: move errors, notes: [],
     }
 }
 

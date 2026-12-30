@@ -42,6 +42,7 @@ shareable extern service Sys {
     fn is_working(pid: i64) -> i32 = "mc_is_working"
     fn end_program(pid: i64, start: i64, force: i32) -> i32 = "mc_end_program"
     fn unsaved_in(path: std.ffi.CStr, pid: i64, start: i64, @ptr mut buf: [u8], cap: i32) -> i32 = "mc_unsaved_in"
+    fn keep_unsaved(pid: i64, swap: std.ffi.CStr, dir: std.ffi.CStr, n: i32) -> i32 = "mc_keep_unsaved"
     fn own_pid() -> i64 = "mc_own_pid"
     fn is_terminal() -> i32 = "mc_is_terminal"
     fn term_open() -> i32 = "mc_term_open"

@@ -30,6 +30,7 @@ Package {
             "mc_is_working",
             "mc_end_program",
             "mc_unsaved_in",
+            "mc_keep_unsaved",
             "mc_own_pid",
             "mc_is_terminal",
             "mc_term_open",

@@ -110,8 +110,11 @@ manage: Neovim without a window, idle Gradle and Kotlin daemons, language server
 test browsers, and anything else, which may run on purpose.
 
 - Memory includes what is compressed or swapped out, and everything the program started.
-- For Neovim it names files with unsaved changes. Such a Neovim is asked to quit but never forced;
-  the changes stay in its recovery file (`nvim -r FILE`). Others are forced after 5 seconds.
+- For Neovim it names files with unsaved changes. Every program is asked to quit and forced after
+  5 seconds. A Neovim with unsaved changes is forced only after its recovery files and their text are
+  copied to `~/.local/state/mac-clean/recovered/`; if any copy fails it stays running. Only what reached the
+  recovery files is kept: changes since their last write, and buffers without one (`noswapfile`), are
+  lost. A program that started a Neovim with unsaved changes is left running. Nothing removes those copies.
 - Right before ending one, it checks that it is still the same program and still has no parent.
 - Apps, terminal sessions (tmux, screen, zellij), ssh and key agents are never offered. Put a
   program's path or working folder on the keep list to hide it.

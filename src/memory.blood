@@ -4,7 +4,8 @@ namespace mac_clean
 /// takes disk space. A leftover has no parent any more and isn't managed by macOS (launchd).
 /// Many real services look the same, so nothing here is ever ticked beforehand.
 const WORTH_SHOWING: i64 = 52428800
-/// In the label of a program that holds unsaved files; such a program is never forced to quit.
+/// In the label of a program that holds unsaved files; such a program is forced to quit only once
+/// a copy of them is kept.
 const UNSAVED: str = ", UNSAVED: "
 
 pub fn has_unsaved(label: str) -> bool { label.contains(UNSAVED) }
@@ -108,48 +109,60 @@ priv fn describe(p: Program, unsaved: str, home: str) -> str {
     "$name$warn${if warn.is_empty() { "" } else { "," }}$folder, since ${p.day.replace("  ", " ")} (pid ${p.pid})"
 }
 
-/// Names of files with unsaved changes in this Neovim, from the recovery files it keeps.
-priv fn unsaved_in(p: Program, home: str) -> str needs { std.sys.Fs, Sys } {
+/// This Neovim's recovery files with unsaved changes, each with the name of the file it holds.
+priv fn dirty_swaps(pid: i64, start: i64, home: str) -> Vec<(str, str)> needs { std.sys.Fs, Sys } {
     let dir = "$home/.local/state/nvim/swap"
+    let found: Vec<(str, str)> = []
     let files = std.sys.Fs.list(dir) catch {
-        std.sys.IoError { .. } => { return "" }
+        std.sys.IoError { .. } => { return found }
     }
-    let found: Vec<str> = []
     let buf: Vec<u8> = std.Vec.filled(1024, 0u8)
     for i in 0..files.len() {
         provide { std.mem.Arena } {
-            let path = std.ffi.CStr.from_str("$dir/${files[i].name}") catch {
+            let path = "$dir/${files[i].name}"
+            let cpath = std.ffi.CStr.from_str(path) catch {
                 std.Malformed { .. } => { continue }
             }
-            let n = Sys.unsaved_in(path, p.pid, p.start, mut buf.slice_mut(0, 1024), 1024)
-            if n > 0 { found.push(std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "a file") }
+            let n = Sys.unsaved_in(cpath, pid, start, mut buf.slice_mut(0, 1024), 1024)
+            if n > 0 { found.push((path, std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "a file")) }
         }
     }
-    std.text.join(found, ", ")
+    found
 }
 
-/// Memory of a program and everything it started, and whether this very process is among them.
-priv fn tree_of(all: Vec<Program>, root: i64) -> (i64, bool) needs { Sys } {
-    let me = Sys.own_pid()
+/// Names of files with unsaved changes in this Neovim.
+priv fn unsaved_in(p: Program, home: str) -> str needs { std.sys.Fs, Sys } {
+    let swaps = dirty_swaps(p.pid, p.start, home)
+    let names: Vec<str> = []
+    for i in 0..swaps.len() { names.push(swaps[i].1.clone()) }
+    std.text.join(names, ", ")
+}
+
+/// A program and everything it started.
+priv fn tree_pids(all: Vec<Program>, root: i64) -> Vec<i64> {
     let pids: Vec<i64> = [root]
-    let sum = 0i64
-    let own = false
     let at = 0u64
     while at < pids.len() {
-        if pids[at] == me { own = true }
         for i in 0..all.len() {
-            if all[i].pid == pids[at] { sum += all[i].memory }
             if all[i].parent == pids[at] && !pids.contains(all[i].pid) { pids.push(all[i].pid) }
         }
         at += 1
     }
-    (sum, own)
+    pids
+}
+
+/// Memory of a program and everything it started, and whether this very process is among them.
+priv fn tree_of(all: Vec<Program>, root: i64) -> (i64, bool) needs { Sys } {
+    let pids = tree_pids(all, root)
+    let sum = 0i64
+    for i in 0..all.len() { if pids.contains(all[i].pid) { sum += all[i].memory } }
+    (sum, pids.contains(Sys.own_pid()))
 }
 
 /// Rule id, title and note.
 priv fn leftover_kinds() -> Vec<(str, str, str)> {
     [
-        ("leftover-nvim", "Neovim without a window", "Its editor window is gone. Unsaved changes stay in Neovim's recovery file: nvim -r FILE."),
+        ("leftover-nvim", "Neovim without a window", "Its editor window is gone. Unsaved text is copied first if it has to be forced to quit."),
         ("leftover-build-daemons", "Idle Gradle and Kotlin daemons", "The next build starts them again."),
         ("leftover-language-servers", "Language servers without an editor", "Editors start their own."),
         ("leftover-dev-servers", "Dev servers without a terminal", "May still serve a page you use."),
@@ -205,12 +218,52 @@ pub fn add_leftover_programs(w: World, keep: KeepList, mut out: Vec<CandidateRul
     }
 }
 
-/// Ends one leftover. Returns "" on success, otherwise what went wrong.
-pub fn end_program(label: str, id: FileId) -> str needs { Sys } {
-    let force = if has_unsaved(label) { 0 } else { 1 }
-    let rc = Sys.end_program(id.dev.to_i64(), id.ino.to_i64(), force)
-    if rc == 0 { return "" }
-    if rc == 1 { "changed since it was scanned, left running" } else { "didn't quit, still running" }
+/// Copies every unsaved file of this Neovim to a folder of its own and returns that folder, or ""
+/// when any of them couldn't be copied.
+priv fn keep_unsaved(pid: i64, start: i64, home: str) -> str needs { std.sys.Fs, Sys } {
+    let out = "$home/.local/state/mac-clean/recovered/${Sys.now_secs()}-pid$pid"
+    let swaps = dirty_swaps(pid, start, home)
+    for i in 0..swaps.len() {
+        provide { std.mem.Arena } {
+            let swap = std.ffi.CStr.from_str(swaps[i].0) catch {
+                std.Malformed { .. } => { return "" }
+            }
+            let to = std.ffi.CStr.from_str(out) catch {
+                std.Malformed { .. } => { return "" }
+            }
+            if Sys.keep_unsaved(pid, swap, to, i.to_i32()) != 0 { return "" }
+        }
+    }
+    if swaps.len() == 0 { "" } else { out }
+}
+
+/// Whether something this program started is a Neovim with unsaved text.
+priv fn holds_unsaved(all: Vec<Program>, root: i64, home: str) -> bool needs { std.sys.Fs, Sys } {
+    let pids = tree_pids(all, root)
+    for i in 0..all.len() {
+        if all[i].pid != root && pids.contains(all[i].pid) && !dirty_swaps(all[i].pid, all[i].start, home).is_empty() { return true }
+    }
+    false
+}
+
+/// Ends one leftover. Returns what went wrong ("" on success), and where unsaved text was kept.
+pub fn end_program(label: str, id: FileId, home: str) -> (str, str) needs { std.sys.Fs, Sys } {
+    let pid = id.dev.to_i64()
+    let start = id.ino.to_i64()
+    let .Some(all) = programs() else { return ("couldn't list programs, left running", "") }
+    if holds_unsaved(all, pid, home) { return ("a Neovim it started has unsaved text, left running", "") }
+    let rc = Sys.end_program(pid, start, 0)
+    if rc == 0 { return ("", "") }
+    if rc == 1 { return ("changed since it was scanned, left running", "") }
+    // Looked at again: it may have changed since the scan.
+    if !has_unsaved(label) && dirty_swaps(pid, start, home).is_empty() {
+        return if Sys.end_program(pid, start, 2) == -1 { ("didn't quit, still running", "") } else { ("", "") }
+    }
+    let kept = keep_unsaved(pid, start, home)
+    if kept.is_empty() { return ("didn't quit and its unsaved text couldn't be copied, still running", "") }
+    let copied = "What its recovery files held is in ${short_path(kept, home)}"
+    if Sys.end_program(pid, start, 2) == -1 { return ("didn't quit, still running. $copied", "") }
+    ("", "pid $pid was forced to quit. $copied; anything not written there is gone.")
 }
 
 /// `mac-clean memory`: swap, the biggest programs with their helpers, and the leftovers.

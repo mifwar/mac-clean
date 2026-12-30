@@ -1,9 +1,12 @@
 /* Running programs of this user: what they use, where they came from, and ending them. */
+#include <copyfile.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <libproc.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +14,7 @@
 #include <sys/proc_info.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -127,7 +131,8 @@ static int alive(Target t) {
     return facts(t.pid, &b) && b.pbi_status != SZOMB && start_of(&b) == t.start;
 }
 
-/* Asks the program and everything it started to quit, and after 5 seconds forces it when `force`.
+/* Asks the program and everything it started to quit, and after 5 seconds forces it when `force`
+ * is 1. With 2 it is forced right away, for one that was already asked.
  * Only while it is still the program that began at `start` and its parent is still gone.
  * Returns 0 gone, 1 it is another program now, -1 still running. */
 int32_t mc_end_program(int64_t pid, int64_t start, int32_t force) {
@@ -150,7 +155,7 @@ int32_t mc_end_program(int64_t pid, int64_t start, int32_t force) {
             if (!known && n <= count) t[n++] = (Target){pids[i], start_of(&b)};
         }
     int left = n;
-    for (int round = 0; round < 2 && left; round++) {
+    for (int round = force == 2; round < 2 && left; round++) {
         if (round && !force) break;
         for (int i = 0; i < n; i++) if (alive(t[i])) kill(t[i].pid, round ? SIGKILL : SIGTERM);
         for (int wait = 0; wait < 50; wait++) {
@@ -189,6 +194,60 @@ int32_t mc_unsaved_in(const char *path, int64_t pid, int64_t start, uint8_t *buf
     if (len > cap) len = cap;
     memcpy(buf, b + NAME, (size_t)len);
     return len;
+}
+
+static int make_folders(const char *dir) {
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof(p), "%s", dir) >= (int)sizeof(p)) return -1;
+    for (char *s = p + 1;; s++) {
+        if (*s != '/' && *s) continue;
+        char c = *s;
+        *s = 0;
+        if (mkdir(p, 0700) && errno != EEXIST) return -1;
+        if (!c) return 0;
+        *s = c;
+    }
+}
+
+/* Copies the swap file into `dir` as N.swp, then has the same Neovim write its text to N.txt.
+ * Returns 0 only when both are there and recovery reported no error. */
+int32_t mc_keep_unsaved(int64_t pid, const char *swap, const char *dir, int32_t n) {
+    char copy[32], text[32], write_cmd[96], exe[PROC_PIDPATHINFO_MAXSIZE], path[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%d.swp", n);
+    snprintf(text, sizeof(text), "%d.txt", n);
+    snprintf(write_cmd, sizeof(write_cmd), "try | noautocmd w ++enc=utf-8 %s | catch | cquit | endtry", text);
+    if (make_folders(dir)) return -1;
+    if (snprintf(path, sizeof(path), "%s/%s", dir, copy) >= (int)sizeof(path) || copyfile(swap, path, NULL, COPYFILE_DATA | COPYFILE_EXCL)) return -1;
+    if (proc_pidpath((pid_t)pid, exe, sizeof(exe)) <= 0) return -1;
+
+    /* No config, plugins or autocommands: they change the text or leave errors behind. */
+    char *argv[] = {exe, "--headless", "-u", "NONE", "-n", "-i", "NONE", "-r", copy,
+                    "-c", "if v:errmsg != '' | cquit | endif", "-c", write_cmd, "-c", "qa!", NULL};
+    extern char **environ;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    /* The replacement without _np needs macOS 26. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    posix_spawn_file_actions_addchdir_np(&fa, dir);
+#pragma clang diagnostic pop
+    for (int fd = 0; fd < 3; fd++) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", O_RDWR, 0);
+    pid_t child;
+    int failed = posix_spawn(&child, exe, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (failed) return -1;
+
+    int status = 0, done = 0;
+    for (int wait = 0; wait < 100 && !done; wait++) {
+        pid_t got = waitpid(child, &status, WNOHANG);
+        if (got < 0) return -1;
+        done = got == child;
+        if (!done) usleep(100000);
+    }
+    if (!done) { kill(child, SIGKILL); waitpid(child, &status, 0); return -1; }
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/%s", dir, text);
+    return WIFEXITED(status) && !WEXITSTATUS(status) && !stat(path, &st) ? 0 : -1;
 }
 
 int64_t mc_own_pid(void) { return getpid(); }
